@@ -1,0 +1,20 @@
+# Clean-room RUST EDITION materials (vanilla stone palette)
+newmtl face
+Kd 0.8157 0.7725 0.7529
+d 1.0
+
+newmtl highlight
+Kd 0.8863 0.8471 0.8353
+d 1.0
+
+newmtl rim
+Kd 0.6000 0.5765 0.5686
+d 1.0
+
+newmtl extrusion
+Kd 0.2392 0.2235 0.2196
+d 1.0
+
+newmtl edge
+Kd 0.1765 0.1647 0.1647
+d 1.0

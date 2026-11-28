@@ -127,7 +127,7 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 phases(crate::screen_draw::RenderPhase::Background, batch);
-                draw_logo(atlas, batch, w);
+                self.draw_main_logo(atlas, batch, w, h, cursor);
                 if let Some(splash) = self.splash_text(hide_splash) {
                     let tw = HudBatch::text_width(atlas, splash);
                     let start = batch.vertices.len();

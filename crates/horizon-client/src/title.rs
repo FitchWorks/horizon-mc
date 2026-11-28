@@ -130,6 +130,16 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
     );
 }
 
+#[derive(Default)]
+struct Edition3d {
+    awake: bool,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    last_frame: Option<std::time::Instant>,
+    uploaded: Option<(u64, f32, f32)>,
+    scratch: crate::title_edition::Scratch,
+}
+
 /// `OptimizeWorldScreen.DIMENSION_COLORS`.
 fn dimension_color(level: &str) -> u32 {
     match level {
@@ -469,6 +479,9 @@ pub struct Title {
     warning_check: Cell<[f32; 4]>,
     /// The bottom notice's `PlainTextButton` as last drawn: x, y, width, height.
     credits_button: Cell<[f32; 4]>,
+    /// The interactive "RUST EDITION" banner as last drawn: x, y, width, height.
+    edition_button: Cell<[f32; 4]>,
+    edition_3d: RefCell<Edition3d>,
     /// `Minecraft.allowsMultiplayer()` once the account's attributes are known.
     pub allows_multiplayer: bool,
     /// `TitleScreen.getMultiplayerDisabledReason` (a key), read with
@@ -938,6 +951,8 @@ impl Title {
             message_lines: Cell::new(1),
             warning_check: Cell::new([0.0; 4]),
             credits_button: Cell::new([0.0; 4]),
+            edition_button: Cell::new([0.0; 4]),
+            edition_3d: RefCell::new(Edition3d::default()),
             allows_multiplayer: true,
             multiplayer_disabled: "title.multiplayer.disabled",
             ban_queue: Default::default(),
@@ -968,6 +983,109 @@ impl Title {
             preparing: false,
             reopen_data_packs: false,
         }
+    }
+    pub(super) fn draw_main_logo(
+        &self,
+        atlas: &HudAtlas,
+        batch: &mut HudBatch,
+        w: f32,
+        h: f32,
+        cursor: (f32, f32),
+    ) {
+        batch.sprite_region(
+            atlas,
+            "gui/title/minecraft",
+            [(w / 2.0).floor() - 128.0, 30.0, 256.0, 44.0],
+            256.0,
+            64.0,
+        );
+        let edition_rect = [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0];
+        let Some((palette, live_rect)) = atlas.edition_palette.zip(
+            atlas
+                .sprites
+                .get(crate::title_edition::LIVE_SPRITE)
+                .copied(),
+        ) else {
+            self.edition_button.set([0.0; 4]);
+            batch.sprite_region(
+                atlas,
+                crate::title_edition::SPRITE,
+                edition_rect,
+                128.0,
+                16.0,
+            );
+            return;
+        };
+        self.edition_button.set(edition_rect);
+        let mut state = self.edition_3d.borrow_mut();
+        let now = std::time::Instant::now();
+        let raw_dt = state
+            .last_frame
+            .replace(now)
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+        if raw_dt > 0.5 {
+            // Returning from another screen or pause forces a fresh live upload.
+            state.uploaded = None;
+        }
+        let dt = raw_dt.min(0.1);
+        let strength =
+            crate::title_edition::reactivity(self.started.elapsed().as_secs_f32(), state.awake);
+        let cx = edition_rect[0] + edition_rect[2] * 0.5;
+        let cy = edition_rect[1] + edition_rect[3] * 0.5;
+        let nx = ((cursor.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        let ny = ((cursor.1 - cy) / (h * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        let target_yaw = nx * crate::title_edition::MAX_YAW_DEG * strength;
+        let target_pitch = ny * crate::title_edition::MAX_PITCH_DEG * strength;
+        if dt > 0.0 {
+            let alpha = 1.0 - (-dt * 8.0).exp();
+            state.yaw_deg += (target_yaw - state.yaw_deg) * alpha;
+            state.pitch_deg += (target_pitch - state.pitch_deg) * alpha;
+        }
+        if strength == 0.0 && state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 {
+            state.yaw_deg = 0.0;
+            state.pitch_deg = 0.0;
+        }
+        if state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 {
+            batch.sprite_region(
+                atlas,
+                crate::title_edition::SPRITE,
+                edition_rect,
+                128.0,
+                16.0,
+            );
+            return;
+        }
+        let needs_upload = match state.uploaded {
+            Some((rev, prev_yaw, prev_pitch)) => {
+                rev != atlas.revision
+                    || (prev_yaw - state.yaw_deg).abs() > 0.008
+                    || (prev_pitch - state.pitch_deg).abs() > 0.008
+            }
+            None => true,
+        };
+        if needs_upload {
+            let (yaw, pitch) = (state.yaw_deg, state.pitch_deg);
+            let rgba =
+                crate::title_edition::render_live_pose(palette, yaw, pitch, &mut state.scratch);
+            batch.patches.push(crate::font::Patch {
+                x: (live_rect.u0 * atlas.width as f32).round() as u32,
+                y: (live_rect.v0 * atlas.height as f32).round() as u32,
+                width: crate::title_edition::LIVE_WIDTH as u32,
+                height: crate::title_edition::LIVE_HEIGHT as u32,
+                rgba,
+            });
+            state.uploaded = Some((atlas.revision, yaw, pitch));
+        }
+        let pad_gui = crate::title_edition::LIVE_PAD as f32 / 4.0;
+        batch.sprite_scaled(
+            atlas,
+            crate::title_edition::LIVE_SPRITE,
+            edition_rect[0] - pad_gui,
+            edition_rect[1] - pad_gui,
+            crate::title_edition::LIVE_WIDTH as f32 / 4.0,
+            crate::title_edition::LIVE_HEIGHT as f32 / 4.0,
+            u32::MAX,
+        );
     }
     /// Retain additional repository sources across world-creation screens.
     pub fn set_additional_data_packs(
@@ -2455,6 +2573,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             let [bx, by, bw, bh] = self.credits_button.get();
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 return (Action::Credits, true);
+            }
+            let [ex, ey, ew, eh] = self.edition_button.get();
+            if ew > 0.0 && (ex..ex + ew).contains(&x) && (ey..ey + eh).contains(&y) {
+                self.edition_3d.borrow_mut().awake = true;
+                return (Action::None, false);
             }
         }
         let hit = self
@@ -4452,5 +4575,85 @@ mod classic_tests {
                     .any(|v| v.color == rgba(255, 255, 0, 255))
             );
         }
+    }
+
+    #[test]
+    fn clicking_edition_banner_wakes_live_3d_patches() {
+        let root = Path::new("/nonexistent/horizon-test-resources");
+        let mut atlas = HudAtlas::build(
+            &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
+        )
+        .unwrap();
+        let r = crate::hud::Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            w: 1024,
+            h: 256,
+        };
+        atlas.sprites.insert("gui/title/minecraft".into(), r);
+        atlas.sprites.insert(
+            crate::title_edition::SPRITE.into(),
+            crate::hud::Rect { w: 128, h: 16, ..r },
+        );
+        atlas.sprites.insert(
+            crate::title_edition::LIVE_SPRITE.into(),
+            crate::hud::Rect {
+                u0: 0.25,
+                v0: 0.5,
+                u1: 0.75,
+                v1: 0.75,
+                w: crate::title_edition::LIVE_WIDTH as u32,
+                h: crate::title_edition::LIVE_HEIGHT as u32,
+            },
+        );
+        atlas.edition_palette = Some(crate::title_edition::Palette::sample(&[]));
+
+        let mut title = Title::new(PathBuf::new(), root, "");
+        let mut resting = HudBatch::scratch([1920, 1080]);
+        let size = (resting.width, resting.height);
+        title.draw(&atlas, &mut resting, (1920.0, 200.0), true, &mut |_, _| {});
+        assert!(resting.patches.is_empty());
+        assert_eq!(resting.vertices[6].uv, [0.0, 0.0]);
+
+        let cx = (size.0 / 2.0).floor();
+        assert_eq!(title.click(cx, 74.0, size), (Action::None, false));
+        title.edition_3d.borrow_mut().last_frame =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+
+        let mut tilted = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut tilted, (1920.0, 200.0), true, &mut |_, _| {});
+        assert_eq!(tilted.patches.len(), 1);
+        let patch = &tilted.patches[0];
+        assert_eq!(
+            (patch.x, patch.y, patch.width, patch.height),
+            (
+                (0.25 * atlas.width as f32).round() as u32,
+                (0.5 * atlas.height as f32).round() as u32,
+                crate::title_edition::LIVE_WIDTH as u32,
+                crate::title_edition::LIVE_HEIGHT as u32,
+            )
+        );
+        assert_eq!(
+            patch.rgba.len(),
+            crate::title_edition::LIVE_WIDTH * crate::title_edition::LIVE_HEIGHT * 4
+        );
+        assert_eq!(tilted.vertices[6].pos, [cx - 68.0, 63.0]);
+        assert_eq!(tilted.vertices[8].pos, [cx + 68.0, 87.0]);
+        assert_eq!(tilted.vertices[6].uv, [0.25, 0.5]);
+
+        // Custom packs (`edition_palette == None`) stay untouched on click.
+        atlas.edition_palette = None;
+        let mut custom = Title::new(PathBuf::new(), root, "");
+        let mut before = HudBatch::scratch([1920, 1080]);
+        custom.draw(&atlas, &mut before, (1920.0, 200.0), true, &mut |_, _| {});
+        custom.click(cx, 74.0, size);
+        assert!(!custom.edition_3d.borrow().awake);
+        custom.edition_3d.borrow_mut().last_frame =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        let mut after = HudBatch::scratch([1920, 1080]);
+        custom.draw(&atlas, &mut after, (1920.0, 200.0), true, &mut |_, _| {});
+        assert!(after.patches.is_empty());
     }
 }
