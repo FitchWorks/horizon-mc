@@ -37,8 +37,10 @@ const VANILLA: u64 = 0x4249_0538_6dfb_181f;
 const SS: usize = 4;
 const OUTLINE_RADIUS_SUB: usize = 4 * SS;
 
-// World camera calibrated to vanilla 26.3's `edition.png` vanishing points:
-// VP1 = (262, -1445) and VP2 = (262, +588).
+// Calibrated from vanilla 26.3 `edition.png`'s two orthogonal vanishing points
+// VP1 = (262, -1445) and VP2 = (262, +588) against the baseline y = 42:
+// FOCAL = sqrt((42 - (-1445)) * (588 - 42)), PITCH = atan((588 - 42) / FOCAL).
+// WORLD_H and WORLD_D come from the front height and underside depth in 512x64.
 const WORLD_H: f64 = 45.60;
 const WORLD_D: f64 = 15.67;
 const VP_X: f64 = 262.0;
@@ -87,6 +89,8 @@ pub struct Palette {
 
 impl Palette {
     pub fn sample(pixels: &[u8]) -> Self {
+        // Anti-aliased edges sit between vanilla's 6 flat shades; taking the modal
+        // opaque pixel per luminance band recovers the exact palette without shipping it.
         let mut bands: [HashMap<Rgba, u32>; 6] = std::array::from_fn(|_| HashMap::new());
         for &p in pixels.as_chunks::<4>().0 {
             if p[3] < 255 {
@@ -166,6 +170,8 @@ impl Scratch {
         self.bridge_proj
             .resize(bridge_vert_count, ScreenPt::default());
 
+        // zbuf stores reverse-Z (1/z, 0 = empty). On resize clear the existing prefix
+        // too; otherwise wipe only the previous frame's active y-band.
         let len = self.sw * self.sh;
         if self.zbuf.len() != len || self.col_dist.len() != self.sw {
             self.zbuf.fill(0.0);
@@ -259,6 +265,7 @@ impl Scratch {
 
     fn raster_tri(&mut self, a: ScreenPt, b: ScreenPt, c: ScreenPt, col: Rgba) {
         self.raster_tri_with(a, b, c, |s, idx, a, b, c, w0, w1, w2, inv_area| {
+            // Reverse-Z (1/z) avoids per-subpixel division on flat stone faces.
             let inv_z = ((w0 * a.inv_z + w1 * b.inv_z + w2 * c.inv_z) * inv_area) as f32;
             if inv_z > s.zbuf[idx] {
                 s.zbuf[idx] = inv_z;
@@ -683,6 +690,7 @@ fn render_into(
     let pad_f = pad as f64;
 
     let transform = |raw: &[DVec3], world: &mut [DVec3], proj: &mut [ScreenPt]| {
+        // Pivot around the mesh midpoint so yaw/pitch swing the ends symmetrically.
         const PY: f64 = WORLD_H * 0.5;
         const PZ: f64 = -WORLD_D * 0.5;
         for ((&v, w), p) in raw.iter().zip(world.iter_mut()).zip(proj.iter_mut()) {
@@ -720,6 +728,7 @@ fn render_into(
         max_sy = max_sy.max(p.sy);
     }
     if min_sy <= max_sy {
+        // +2 subpixels leaves empty top/bottom rows so the span flood-fill wraps around.
         let pad_sub = (OUTLINE_RADIUS_SUB + 2) as f64;
         let raw_y0 = (min_sy - pad_sub).floor().max(0.0) as usize;
         let raw_y1 = ((max_sy + pad_sub).ceil() as usize + 1).min(scratch.sh);
@@ -776,6 +785,7 @@ fn render_into(
         .iter_mut()
         .zip(&scratch.outline[start..end])
     {
+        // outline marks exterior = 2, so != 2 covers both dilated outline (1) and sealed counters (0).
         if o != 2 && c[3] == 0 {
             *c = palette.outline;
         }

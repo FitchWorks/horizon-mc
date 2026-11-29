@@ -1080,6 +1080,7 @@ impl Title {
             state.uploaded = Some((atlas.revision, yaw, pitch));
             state.last_upload = Some(now);
         }
+        // Atlas texels are 4x GUI px; shifting by -LIVE_PAD/4 keeps neutral aligned with SPRITE.
         let pad_gui = crate::title_edition::LIVE_PAD as f32 / 4.0;
         batch.sprite_scaled(
             atlas,
@@ -2578,6 +2579,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 return (Action::Credits, true);
             }
+            // Hit-test directly instead of widgets::record so the banner stays an easter egg, not a focus stop.
             let [ex, ey, ew, eh] = self.edition_button.get();
             if ew > 0.0 && (ex..ex + ew).contains(&x) && (ey..ey + eh).contains(&y) {
                 self.edition_3d.borrow_mut().awake = true;
