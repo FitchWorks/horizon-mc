@@ -139,15 +139,32 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
     draw_static_edition(atlas, batch, edition_rect(w));
 }
 
-#[derive(Default)]
 struct Edition3d {
     main_secs: f32,
     yaw_deg: f32,
     pitch_deg: f32,
     last_frame: Option<std::time::Instant>,
     last_upload: Option<std::time::Instant>,
-    uploaded: Option<(u64, u64, f32, f32)>,
+    uploaded: Option<(u64, u64, f32, f32, f32)>,
+    rust_seed: u64,
+    rust_texture: Option<(u64, crate::title_edition::RustTexture)>,
     scratch: crate::title_edition::Scratch,
+}
+
+impl Default for Edition3d {
+    fn default() -> Self {
+        Self {
+            main_secs: 0.0,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            last_frame: None,
+            last_upload: None,
+            uploaded: None,
+            rust_seed: crate::title_edition::runtime_seed(),
+            rust_texture: None,
+            scratch: crate::title_edition::Scratch::default(),
+        }
+    }
 }
 
 /// `OptimizeWorldScreen.DIMENSION_COLORS`.
@@ -1034,6 +1051,7 @@ impl Title {
         }
         let dt = raw_dt.min(0.1);
         let strength = crate::title_edition::reactivity(state.main_secs);
+        let rust = crate::title_edition::oxidation(state.main_secs);
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
         let nx = ((cursor.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
@@ -1049,18 +1067,33 @@ impl Title {
             state.yaw_deg = 0.0;
             state.pitch_deg = 0.0;
         }
-        if state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 {
+        if state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 && rust <= 0.0 {
             draw_static_edition(atlas, batch, rect);
             return;
         }
         let epoch = crate::title_edition::live_upload_epoch();
+        let tex_stale = state
+            .rust_texture
+            .as_ref()
+            .is_none_or(|(rev, _)| *rev != atlas.revision);
+        if rust > 0.0 && tex_stale {
+            let seed = state.rust_seed;
+            state.rust_texture = Some((
+                atlas.revision,
+                crate::title_edition::RustTexture::generate(palette, seed),
+            ));
+        }
         let needs_upload = match state.uploaded {
             None => true,
-            Some((rev, prev_epoch, _, _)) if rev != atlas.revision || prev_epoch != epoch => true,
-            Some((_, _, prev_yaw, prev_pitch)) => {
-                let moved = (prev_yaw - state.yaw_deg).abs() > 0.008
-                    || (prev_pitch - state.pitch_deg).abs() > 0.008;
-                moved
+            Some((rev, prev_epoch, _, _, _)) if rev != atlas.revision || prev_epoch != epoch => {
+                true
+            }
+            Some((_, _, _, _, prev_rust)) if rust >= 1.0 && prev_rust < 1.0 => true,
+            Some((_, _, prev_yaw, prev_pitch, prev_rust)) => {
+                let changed = (prev_yaw - state.yaw_deg).abs() > 0.008
+                    || (prev_pitch - state.pitch_deg).abs() > 0.008
+                    || (prev_rust - rust).abs() > 0.005;
+                changed
                     && state
                         .last_upload
                         .is_none_or(|t| now.saturating_duration_since(t) >= LIVE_UPLOAD_INTERVAL)
@@ -1068,8 +1101,18 @@ impl Title {
         };
         if needs_upload {
             let (yaw, pitch) = (state.yaw_deg, state.pitch_deg);
-            let rgba =
-                crate::title_edition::render_live_pose(palette, yaw, pitch, &mut state.scratch);
+            let state_ref = &mut *state;
+            let tex = (rust > 0.0)
+                .then(|| state_ref.rust_texture.as_ref().map(|(_, t)| t))
+                .flatten();
+            let rgba = crate::title_edition::render_live_pose_oxidized(
+                palette,
+                yaw,
+                pitch,
+                rust,
+                tex,
+                &mut state_ref.scratch,
+            );
             batch.patches.push(crate::font::Patch {
                 x: (live_rect.u0 * atlas.width as f32).round() as u32,
                 y: (live_rect.v0 * atlas.height as f32).round() as u32,
@@ -1077,7 +1120,7 @@ impl Title {
                 height: crate::title_edition::LIVE_HEIGHT as u32,
                 rgba,
             });
-            state.uploaded = Some((atlas.revision, epoch, yaw, pitch));
+            state.uploaded = Some((atlas.revision, epoch, yaw, pitch, rust));
             state.last_upload = Some(now);
         }
         // Atlas texels are 4x GUI px; shifting by -LIVE_PAD/4 keeps neutral aligned with SPRITE.
@@ -4680,6 +4723,42 @@ mod classic_tests {
         let mut rebuilt = HudBatch::scratch([1920, 1080]);
         title.draw(&atlas, &mut rebuilt, (1920.0, 200.0), true, &mut |_, _| {});
         assert_eq!(rebuilt.patches.len(), 1);
+
+        // Idle past 1..4 minutes creeps oxidation onto "RUST" even with neutral cursor.
+        let pad = crate::title_edition::LIVE_PAD;
+        let rust_warm_count = |buf: &[u8]| -> usize {
+            (0..crate::title_edition::LIVE_HEIGHT)
+                .flat_map(|y| (pad..pad + 195).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let i = (y * crate::title_edition::LIVE_WIDTH + x) * 4;
+                    buf[i + 3] == 255 && buf[i] > buf[i + 2] + 35
+                })
+                .count()
+        };
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.yaw_deg = 0.0;
+            st.pitch_deg = 0.0;
+            st.main_secs = 150.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+            st.last_upload = None;
+        }
+        let mut mid_ox = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut mid_ox, (cx, 74.0), true, &mut |_, _| {});
+        assert_eq!(mid_ox.patches.len(), 1);
+        let mid_warm = rust_warm_count(&mid_ox.patches[0].rgba);
+
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.main_secs = 250.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+            st.last_upload = None;
+        }
+        let mut full_ox = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut full_ox, (cx, 74.0), true, &mut |_, _| {});
+        assert_eq!(full_ox.patches.len(), 1);
+        let full_warm = rust_warm_count(&full_ox.patches[0].rgba);
+        assert!(mid_warm > 0 && full_warm > mid_warm);
 
         // Custom packs (`edition_palette == None`) stay static even when Extra is enabled.
         atlas.edition_palette = None;
