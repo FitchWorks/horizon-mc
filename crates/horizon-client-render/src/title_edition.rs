@@ -596,6 +596,8 @@ impl Scratch {
         }
     }
 
+    // Bake the 5 x 1,168 shade LUT once per (palette, seed, rust) step instead of
+    // evaluating smoothstep/lerp on every covered subpixel.
     fn ensure_rust_lut(&mut self, palette: Palette, tex: &RustTexture, rust: f32) {
         let key = (palette, tex.seed, rust.to_bits());
         let total = Mtl::ALL.len() * TEX_CELLS;
@@ -642,6 +644,7 @@ impl Scratch {
                     let oy =
                         (w0 * a.oy_inv_z + w1 * b.oy_inv_z + w2 * c.oy_inv_z) * inv_area * depth
                             + nudge[1];
+                    // "RUST" glyphs in rust_edition.obj: left margin 4, width 40, gap 7 (stride 47).
                     let letter = (((ox - 4.0) / 47.0).floor() as isize).clamp(0, 3) as usize;
                     let lx = (((ox - (4.0 + letter as f64 * 47.0)) * 16.0 / 40.0).floor() as isize)
                         .clamp(0, 15) as usize;
@@ -880,6 +883,8 @@ impl Mesh {
                     i
                 })
             });
+            // "RUST" sits left of the word gap (x < 195). Extruded side/top/bottom faces lie
+            // on exact grid edges, so nudge 1e-3 inward along -normal to keep floor() inside the glyph.
             let is_rust_word = idx.iter().all(|&i| verts[i].x + VP_X < 195.0);
             let p0 = verts[idx[0]];
             let p1 = verts[idx[1]];
@@ -1023,9 +1028,8 @@ pub fn reactivity(idle_secs: f32) -> f32 {
 
 /// Idle oxidation progress in `[0.0, 1.0]` for `"RUST"`, holding purely clean
 /// vanilla stone for `IDLE_DELAY_SECS` before creeping organically over `1 -> 4 min`.
-/// Unlike tilt reactivity, clicking does not accelerate oxidation.
 pub fn oxidation(elapsed_secs: f32) -> f32 {
-    reactivity(elapsed_secs, false)
+    reactivity(elapsed_secs)
 }
 
 #[derive(Clone, Copy)]
