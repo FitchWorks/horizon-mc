@@ -9,6 +9,7 @@
 //! the title screen idle past a minute) wakes subtle cursor-following 3D
 //! parallax. A resource pack's own `edition.png` stays untouched.
 
+use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -49,33 +50,12 @@ const OBJ_SOURCE: &str = include_str!("title_edition/rust_edition.obj");
 
 type Rgba = [u8; 4];
 
-#[derive(Clone, Copy, Default)]
-struct Vec3 {
-    x: f64,
-    y: f64,
-    z: f64,
-}
-
-impl Vec3 {
-    fn sub(self, other: Self) -> Self {
-        Self {
-            x: self.x - other.x,
-            y: self.y - other.y,
-            z: self.z - other.z,
-        }
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return f32::from(x >= edge1);
     }
-
-    fn cross(self, other: Self) -> Self {
-        Self {
-            x: self.y * other.z - self.z * other.y,
-            y: self.z * other.x - self.x * other.z,
-            z: self.x * other.y - self.y * other.x,
-        }
-    }
-
-    fn dot(self, other: Self) -> f64 {
-        self.x * other.x + self.y * other.y + self.z * other.z
-    }
+    let u = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -155,17 +135,18 @@ impl Palette {
 pub struct Scratch {
     sw: usize,
     sh: usize,
-    world_verts: Vec<Vec3>,
+    dirty_y0: usize,
+    dirty_y1: usize,
+    world_verts: Vec<DVec3>,
     proj: Vec<ScreenPt>,
-    bridge_world: Vec<Vec3>,
+    bridge_world: Vec<DVec3>,
     bridge_proj: Vec<ScreenPt>,
     zbuf: Vec<f32>,
     cbuf: Vec<Rgba>,
-    solid: Vec<u8>,
     outline_seed: Vec<u8>,
     horiz: Vec<u8>,
     outline: Vec<u8>,
-    seen: Vec<u8>,
+    col_dist: Vec<u8>,
     stack: Vec<u32>,
 }
 
@@ -179,28 +160,35 @@ impl Scratch {
     ) {
         self.sw = width * SS;
         self.sh = height * SS;
-        self.world_verts.resize(vert_count, Vec3::default());
+        self.world_verts.resize(vert_count, DVec3::ZERO);
         self.proj.resize(vert_count, ScreenPt::default());
-        self.bridge_world.resize(bridge_vert_count, Vec3::default());
+        self.bridge_world.resize(bridge_vert_count, DVec3::ZERO);
         self.bridge_proj
             .resize(bridge_vert_count, ScreenPt::default());
 
         let len = self.sw * self.sh;
-        if self.zbuf.len() != len {
-            self.zbuf.resize(len, f32::INFINITY);
-            self.cbuf.resize(len, [0, 0, 0, 0]);
-            self.solid.resize(len, 0);
-            self.outline_seed.resize(len, 0);
-            self.horiz.resize(len, 0);
-            self.outline.resize(len, 0);
-            self.seen.resize(len, 0);
-        } else {
-            self.zbuf.fill(f32::INFINITY);
+        if self.zbuf.len() != len || self.col_dist.len() != self.sw {
+            self.zbuf.fill(0.0);
+            self.zbuf.resize(len, 0.0);
             self.cbuf.fill([0, 0, 0, 0]);
-            self.solid.fill(0);
+            self.cbuf.resize(len, [0, 0, 0, 0]);
+            self.outline_seed.fill(0);
+            self.outline_seed.resize(len, 0);
             self.horiz.fill(0);
+            self.horiz.resize(len, 0);
             self.outline.fill(0);
-            self.seen.fill(0);
+            self.outline.resize(len, 0);
+            self.col_dist.resize(self.sw, 0);
+            self.dirty_y0 = 0;
+            self.dirty_y1 = 0;
+        } else if self.dirty_y0 < self.dirty_y1 {
+            let start = self.dirty_y0 * self.sw;
+            let end = self.dirty_y1 * self.sw;
+            self.zbuf[start..end].fill(0.0);
+            self.cbuf[start..end].fill([0, 0, 0, 0]);
+            self.outline_seed[start..end].fill(0);
+            self.horiz[start..end].fill(0);
+            self.outline[start..end].fill(0);
         }
     }
 
@@ -225,7 +213,14 @@ impl Scratch {
         ))
     }
 
-    fn raster_tri(&mut self, a: ScreenPt, mut b: ScreenPt, mut c: ScreenPt, col: Rgba) {
+    #[inline(always)]
+    fn raster_tri_with(
+        &mut self,
+        a: ScreenPt,
+        mut b: ScreenPt,
+        mut c: ScreenPt,
+        mut plot: impl FnMut(&mut Self, usize, ScreenPt, ScreenPt, ScreenPt, f64, f64, f64, f64),
+    ) {
         let mut area = edge_fn(a.sx, a.sy, b.sx, b.sy, c.sx, c.sy);
         if area.abs() < 1e-9 {
             return;
@@ -253,14 +248,7 @@ impl Scratch {
             let row_idx = y * sw;
             for x in min_x..=max_x {
                 if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
-                    let inv_z = (w0 * a.inv_z + w1 * b.inv_z + w2 * c.inv_z) * inv_area;
-                    let depth = (1.0 / inv_z) as f32;
-                    let idx = row_idx + x;
-                    if depth < self.zbuf[idx] {
-                        self.zbuf[idx] = depth;
-                        self.cbuf[idx] = col;
-                        self.solid[idx] = 1;
-                    }
+                    plot(self, row_idx + x, a, b, c, w0, w1, w2, inv_area);
                 }
                 w0 += dw0_dx;
                 w1 += dw1_dx;
@@ -269,127 +257,160 @@ impl Scratch {
         }
     }
 
-    fn raster_mask_tri(&mut self, a: ScreenPt, mut b: ScreenPt, mut c: ScreenPt) {
-        let area = edge_fn(a.sx, a.sy, b.sx, b.sy, c.sx, c.sy);
-        if area.abs() < 1e-9 {
-            return;
-        }
-        if area < 0.0 {
-            std::mem::swap(&mut b, &mut c);
-        }
-        let Some((min_x, max_x, min_y, max_y)) = self.tri_bounds(a, b, c) else {
-            return;
-        };
-
-        let dw0_dx = -(c.sy - b.sy);
-        let dw1_dx = -(a.sy - c.sy);
-        let dw2_dx = -(b.sy - a.sy);
-        let px0 = min_x as f64 + 0.5;
-        let sw = self.sw;
-
-        for y in min_y..=max_y {
-            let py = y as f64 + 0.5;
-            let mut w0 = edge_fn(b.sx, b.sy, c.sx, c.sy, px0, py);
-            let mut w1 = edge_fn(c.sx, c.sy, a.sx, a.sy, px0, py);
-            let mut w2 = edge_fn(a.sx, a.sy, b.sx, b.sy, px0, py);
-            let row_idx = y * sw;
-            for x in min_x..=max_x {
-                if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
-                    self.outline_seed[row_idx + x] = 1;
-                }
-                w0 += dw0_dx;
-                w1 += dw1_dx;
-                w2 += dw2_dx;
+    fn raster_tri(&mut self, a: ScreenPt, b: ScreenPt, c: ScreenPt, col: Rgba) {
+        self.raster_tri_with(a, b, c, |s, idx, a, b, c, w0, w1, w2, inv_area| {
+            let inv_z = ((w0 * a.inv_z + w1 * b.inv_z + w2 * c.inv_z) * inv_area) as f32;
+            if inv_z > s.zbuf[idx] {
+                s.zbuf[idx] = inv_z;
+                s.cbuf[idx] = col;
+                s.outline_seed[idx] = 1;
             }
-        }
+        });
+    }
+
+    fn raster_mask_tri(&mut self, a: ScreenPt, b: ScreenPt, c: ScreenPt) {
+        self.raster_tri_with(a, b, c, |s, idx, _, _, _, _, _, _, _| {
+            s.outline_seed[idx] = 1;
+        });
     }
 
     /// Uniform 4.0-texel Chebyshev (`L_inf`) silhouette dilation via separable
-    /// horizontal + vertical 1D distance passes.
+    /// horizontal + row-major vertical 1D distance passes.
     fn dilate_chebyshev(&mut self) {
-        let (sw, sh) = (self.sw, self.sh);
-        for y in 0..sh {
+        let (sw, y0, y1) = (self.sw, self.dirty_y0, self.dirty_y1);
+        if y0 >= y1 {
+            return;
+        }
+        let r_plus_1 = OUTLINE_RADIUS_SUB + 1;
+        for y in y0..y1 {
             let row = &self.outline_seed[y * sw..(y + 1) * sw];
+            if !row.iter().any(|&s| s != 0) {
+                continue;
+            }
             let out_row = &mut self.horiz[y * sw..(y + 1) * sw];
-            let mut dist = OUTLINE_RADIUS_SUB + 1;
+            let mut rem = 0usize;
             for (&s, o) in row.iter().zip(out_row.iter_mut()) {
-                dist = if s != 0 { 0 } else { dist + 1 };
-                if dist <= OUTLINE_RADIUS_SUB {
+                if s != 0 {
+                    rem = r_plus_1;
+                }
+                if rem > 0 {
                     *o = 1;
+                    rem -= 1;
                 }
             }
-            dist = OUTLINE_RADIUS_SUB + 1;
+            rem = 0;
             for (&s, o) in row.iter().rev().zip(out_row.iter_mut().rev()) {
-                dist = if s != 0 { 0 } else { dist + 1 };
-                if dist <= OUTLINE_RADIUS_SUB {
+                if s != 0 {
+                    rem = r_plus_1;
+                }
+                if rem > 0 {
+                    *o = 1;
+                    rem -= 1;
+                }
+            }
+        }
+
+        let r_plus_1_u8 = r_plus_1 as u8;
+        self.col_dist.fill(0);
+        for y in y0..y1 {
+            let start = y * sw;
+            let hrow = &self.horiz[start..start + sw];
+            let orow = &mut self.outline[start..start + sw];
+            for ((&h, o), d) in hrow.iter().zip(orow.iter_mut()).zip(&mut self.col_dist) {
+                let next = if h != 0 {
+                    r_plus_1_u8
+                } else {
+                    d.saturating_sub(1)
+                };
+                *d = next;
+                if next != 0 {
                     *o = 1;
                 }
             }
         }
-        for x in 0..sw {
-            let mut dist = OUTLINE_RADIUS_SUB + 1;
-            for y in 0..sh {
-                let idx = y * sw + x;
-                dist = if self.horiz[idx] != 0 { 0 } else { dist + 1 };
-                if dist <= OUTLINE_RADIUS_SUB {
-                    self.outline[idx] = 1;
-                }
-            }
-            dist = OUTLINE_RADIUS_SUB + 1;
-            for y in (0..sh).rev() {
-                let idx = y * sw + x;
-                dist = if self.horiz[idx] != 0 { 0 } else { dist + 1 };
-                if dist <= OUTLINE_RADIUS_SUB {
-                    self.outline[idx] = 1;
+        self.col_dist.fill(0);
+        for y in (y0..y1).rev() {
+            let start = y * sw;
+            let hrow = &self.horiz[start..start + sw];
+            let orow = &mut self.outline[start..start + sw];
+            for ((&h, o), d) in hrow.iter().zip(orow.iter_mut()).zip(&mut self.col_dist) {
+                let next = if h != 0 {
+                    r_plus_1_u8
+                } else {
+                    d.saturating_sub(1)
+                };
+                *d = next;
+                if next != 0 {
+                    *o = 1;
                 }
             }
         }
     }
 
-    /// Close counters and internal stroke pockets (`R`, `D`, `O`, `E-D`, `I-T-I`)
-    /// unreachable from the texture border.
+    /// Mark exterior background as `2` in `outline` via scanline-span flood fill so
+    /// closed counters and internal stroke pockets (`R`, `D`, `O`, `E-D`, `I-T-I`)
+    /// stay `< 2` and fill cleanly.
     fn fill_counters_sub(&mut self) {
-        let (sw, sh) = (self.sw, self.sh);
+        let (sw, y0, y1) = (self.sw, self.dirty_y0, self.dirty_y1);
+        if sw == 0 || y0 >= y1 {
+            return;
+        }
         self.stack.clear();
-        let mut seed = |x: usize, y: usize| {
-            let idx = y * sw + x;
-            if self.outline[idx] == 0 && self.seen[idx] == 0 {
-                self.seen[idx] = 1;
-                self.stack.push(idx as u32);
+        let mut push_if_zero = |x: usize, y: usize| {
+            if self.outline[y * sw + x] == 0 {
+                self.stack.push(((y as u32) << 16) | (x as u32));
             }
         };
         for x in 0..sw {
-            seed(x, 0);
-            seed(x, sh - 1);
+            push_if_zero(x, y0);
+            if y1 - 1 > y0 {
+                push_if_zero(x, y1 - 1);
+            }
         }
-        for y in 1..sh - 1 {
-            seed(0, y);
-            seed(sw - 1, y);
-        }
-
-        while let Some(idx) = self.stack.pop() {
-            let idx = idx as usize;
-            let x = idx % sw;
-            let y = idx / sw;
-            for nidx in [
-                (x > 0).then(|| idx - 1),
-                (x + 1 < sw).then(|| idx + 1),
-                (y > 0).then(|| idx - sw),
-                (y + 1 < sh).then(|| idx + sw),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if self.seen[nidx] == 0 && self.outline[nidx] == 0 {
-                    self.seen[nidx] = 1;
-                    self.stack.push(nidx as u32);
-                }
+        for y in (y0 + 1)..(y1 - 1) {
+            push_if_zero(0, y);
+            if sw > 1 {
+                push_if_zero(sw - 1, y);
             }
         }
 
-        for (o, &s) in self.outline.iter_mut().zip(self.seen.iter()) {
-            if s == 0 {
-                *o = 1;
+        while let Some(packed) = self.stack.pop() {
+            let x = (packed & 0xffff) as usize;
+            let y = (packed >> 16) as usize;
+            let row = y * sw;
+            if self.outline[row + x] != 0 {
+                continue;
+            }
+            let mut lx = x;
+            while lx > 0 && self.outline[row + lx - 1] == 0 {
+                lx -= 1;
+            }
+            let mut span_above = false;
+            let mut span_below = false;
+            let has_above = y > y0;
+            let has_below = y + 1 < y1;
+            let mut cx = lx;
+            while cx < sw && self.outline[row + cx] == 0 {
+                self.outline[row + cx] = 2;
+                if has_above {
+                    let up_zero = self.outline[(y - 1) * sw + cx] == 0;
+                    if !span_above && up_zero {
+                        self.stack.push((((y - 1) as u32) << 16) | (cx as u32));
+                        span_above = true;
+                    } else if span_above && !up_zero {
+                        span_above = false;
+                    }
+                }
+                if has_below {
+                    let dn_zero = self.outline[(y + 1) * sw + cx] == 0;
+                    if !span_below && dn_zero {
+                        self.stack.push((((y + 1) as u32) << 16) | (cx as u32));
+                        span_below = true;
+                    } else if span_below && !dn_zero {
+                        span_below = false;
+                    }
+                }
+                cx += 1;
             }
         }
     }
@@ -397,7 +418,9 @@ impl Scratch {
     fn downsample(&self, width: usize, height: usize) -> Vec<u8> {
         let mut out = vec![0u8; width * height * 4];
         let samples = (SS * SS) as u32;
-        for y in 0..height {
+        let y_start = self.dirty_y0 / SS;
+        let y_end = (self.dirty_y1 / SS).min(height);
+        for y in y_start..y_end {
             for x in 0..width {
                 let mut sr = 0u32;
                 let mut sg = 0u32;
@@ -428,9 +451,9 @@ impl Scratch {
 }
 
 struct Mesh {
-    verts: Vec<Vec3>,
+    verts: Vec<DVec3>,
     quads: Vec<(Mtl, [usize; 4])>,
-    bridge_verts: Vec<Vec3>,
+    bridge_verts: Vec<DVec3>,
     bridge_quads: Vec<[usize; 4]>,
 }
 
@@ -454,7 +477,7 @@ impl Mesh {
                     if let (Ok(x), Ok(y), Ok(z)) =
                         (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>())
                     {
-                        verts.push(Vec3 { x, y, z });
+                        verts.push(DVec3::new(x, y, z));
                     }
                 }
                 Some("usemtl") => {
@@ -521,7 +544,7 @@ impl Mesh {
 }
 
 fn push_bridge_box(
-    verts: &mut Vec<Vec3>,
+    verts: &mut Vec<DVec3>,
     quads: &mut Vec<[usize; 4]>,
     x_base: f64,
     width: f64,
@@ -539,46 +562,14 @@ fn push_bridge_box(
 
     let base = verts.len();
     verts.extend_from_slice(&[
-        Vec3 {
-            x: x0,
-            y: y0,
-            z: z1,
-        }, // 0: front-bottom-left
-        Vec3 {
-            x: x1,
-            y: y0,
-            z: z1,
-        }, // 1: front-bottom-right
-        Vec3 {
-            x: x1,
-            y: y1,
-            z: z1,
-        }, // 2: front-top-right
-        Vec3 {
-            x: x0,
-            y: y1,
-            z: z1,
-        }, // 3: front-top-left
-        Vec3 {
-            x: x0,
-            y: y0,
-            z: z0,
-        }, // 4: back-bottom-left
-        Vec3 {
-            x: x1,
-            y: y0,
-            z: z0,
-        }, // 5: back-bottom-right
-        Vec3 {
-            x: x1,
-            y: y1,
-            z: z0,
-        }, // 6: back-top-right
-        Vec3 {
-            x: x0,
-            y: y1,
-            z: z0,
-        }, // 7: back-top-left
+        DVec3::new(x0, y0, z1), // 0: front-bottom-left
+        DVec3::new(x1, y0, z1), // 1: front-bottom-right
+        DVec3::new(x1, y1, z1), // 2: front-top-right
+        DVec3::new(x0, y1, z1), // 3: front-top-left
+        DVec3::new(x0, y0, z0), // 4: back-bottom-left
+        DVec3::new(x1, y0, z0), // 5: back-bottom-right
+        DVec3::new(x1, y1, z0), // 6: back-top-right
+        DVec3::new(x0, y1, z0), // 7: back-top-left
     ]);
     for face in [
         [0, 1, 2, 3], // +Z front
@@ -630,11 +621,14 @@ pub fn reactivity(elapsed_secs: f32, awake: bool) -> f32 {
     if awake {
         return 1.0;
     }
-    if !elapsed_secs.is_finite() || elapsed_secs <= IDLE_DELAY_SECS {
+    if !elapsed_secs.is_finite() {
         return 0.0;
     }
-    let u = ((elapsed_secs - IDLE_DELAY_SECS) / IDLE_RAMP_SECS).clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
+    smoothstep(
+        IDLE_DELAY_SECS,
+        IDLE_DELAY_SECS + IDLE_RAMP_SECS,
+        elapsed_secs,
+    )
 }
 
 /// Render the clean-room 3D `"RUST EDITION"` mesh at `(yaw_deg, pitch_deg)`
@@ -680,11 +674,7 @@ fn render_into(
     scratch.prepare(m.verts.len(), m.bridge_verts.len(), width, height);
 
     let (sin0, cos0) = PITCH_DEG.to_radians().sin_cos();
-    let cam_pos = Vec3 {
-        x: 0.0,
-        y: -FOCAL * sin0,
-        z: FOCAL * cos0,
-    };
+    let cam_pos = DVec3::new(0.0, -FOCAL * sin0, FOCAL * cos0);
 
     let yaw_rad = f64::from(yaw_deg).to_radians();
     let dpitch_rad = f64::from(pitch_deg).to_radians();
@@ -692,7 +682,7 @@ fn render_into(
     let (sp, cp) = dpitch_rad.sin_cos();
     let pad_f = pad as f64;
 
-    let transform = |raw: &[Vec3], world: &mut [Vec3], proj: &mut [ScreenPt]| {
+    let transform = |raw: &[DVec3], world: &mut [DVec3], proj: &mut [ScreenPt]| {
         const PY: f64 = WORLD_H * 0.5;
         const PZ: f64 = -WORLD_D * 0.5;
         for ((&v, w), p) in raw.iter().zip(world.iter_mut()).zip(proj.iter_mut()) {
@@ -703,11 +693,7 @@ fn render_into(
             let z1 = -x * sy + z * cy;
             let y2 = y * cp - z1 * sp;
             let z2 = y * sp + z1 * cp;
-            let wv = Vec3 {
-                x: x1,
-                y: y2 + PY,
-                z: z2 + PZ,
-            };
+            let wv = DVec3::new(x1, y2 + PY, z2 + PZ);
             *w = wv;
 
             let y_cam = wv.y * cos0 + wv.z * sin0;
@@ -728,12 +714,28 @@ fn render_into(
         &mut scratch.bridge_proj,
     );
 
+    let (mut min_sy, mut max_sy) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in scratch.proj.iter().chain(&scratch.bridge_proj) {
+        min_sy = min_sy.min(p.sy);
+        max_sy = max_sy.max(p.sy);
+    }
+    if min_sy <= max_sy {
+        let pad_sub = (OUTLINE_RADIUS_SUB + 2) as f64;
+        let raw_y0 = (min_sy - pad_sub).floor().max(0.0) as usize;
+        let raw_y1 = ((max_sy + pad_sub).ceil() as usize + 1).min(scratch.sh);
+        scratch.dirty_y0 = (raw_y0 / SS) * SS;
+        scratch.dirty_y1 = (raw_y1.div_ceil(SS) * SS).min(scratch.sh);
+    } else {
+        scratch.dirty_y0 = 0;
+        scratch.dirty_y1 = 0;
+    }
+
     for &(mtl, idx) in &m.quads {
         let p0 = scratch.world_verts[idx[0]];
         let p1 = scratch.world_verts[idx[1]];
         let p2 = scratch.world_verts[idx[2]];
-        let n = p1.sub(p0).cross(p2.sub(p0));
-        if n.dot(cam_pos.sub(p0)) <= 0.0 {
+        let n = (p1 - p0).cross(p2 - p0);
+        if n.dot(cam_pos - p0) <= 0.0 {
             continue;
         }
         let col = palette.color(mtl);
@@ -747,13 +749,12 @@ fn render_into(
         scratch.raster_tri(s[0], s[2], s[3], col);
     }
 
-    scratch.outline_seed.copy_from_slice(&scratch.solid);
     for &idx in &m.bridge_quads {
         let p0 = scratch.bridge_world[idx[0]];
         let p1 = scratch.bridge_world[idx[1]];
         let p2 = scratch.bridge_world[idx[2]];
-        let n = p1.sub(p0).cross(p2.sub(p0));
-        if n.dot(cam_pos.sub(p0)) <= 0.0 {
+        let n = (p1 - p0).cross(p2 - p0);
+        if n.dot(cam_pos - p0) <= 0.0 {
             continue;
         }
         let s = [
@@ -769,13 +770,13 @@ fn render_into(
     scratch.dilate_chebyshev();
     scratch.fill_counters_sub();
 
-    for ((c, &is_solid), &is_outline) in scratch
-        .cbuf
+    let start = scratch.dirty_y0 * scratch.sw;
+    let end = scratch.dirty_y1 * scratch.sw;
+    for (c, &o) in scratch.cbuf[start..end]
         .iter_mut()
-        .zip(&scratch.solid)
-        .zip(&scratch.outline)
+        .zip(&scratch.outline[start..end])
     {
-        if is_solid == 0 && is_outline != 0 {
+        if o != 2 && c[3] == 0 {
             *c = palette.outline;
         }
     }
@@ -828,8 +829,8 @@ mod tests {
     #[test]
     fn mesh_loads_clean_room_obj() {
         let m = mesh();
-        assert_eq!(m.verts.len(), 1444);
-        assert_eq!(m.quads.len(), 869);
+        assert_eq!(m.verts.len(), 718);
+        assert_eq!(m.quads.len(), 474);
         assert_eq!(m.bridge_verts.len(), 24);
         assert_eq!(m.bridge_quads.len(), 18);
     }

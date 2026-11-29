@@ -110,9 +110,14 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
 /// The SafetyScreen's column (WarningScreen: title, 12 px around the message
 /// box of its lines and 4 px padding, the checkbox, then the buttons, 8 px
 /// apart): the title's top.
-/// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
-/// edition banner's top 14 of 16 rows overlapping its bottom by 7.
-fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+// Cap live 208 KB atlas uploads to ~60 Hz on high-refresh monitors.
+const LIVE_UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+fn edition_rect(w: f32) -> [f32; 4] {
+    [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0]
+}
+
+fn draw_minecraft_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
     batch.texture_blit(
         atlas,
         "gui/title/minecraft",
@@ -120,14 +125,18 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
         [0.0; 2],
         [256.0, 64.0],
     );
+}
+
+fn draw_static_edition(atlas: &HudAtlas, batch: &mut HudBatch, rect: [f32; 4]) {
     // The edition banner is generated in the atlas for Horizon's branding.
-    batch.sprite_region(
-        atlas,
-        crate::title_edition::SPRITE,
-        [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0],
-        128.0,
-        16.0,
-    );
+    batch.sprite_region(atlas, crate::title_edition::SPRITE, rect, 128.0, 16.0);
+}
+
+/// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
+/// edition banner's top 14 of 16 rows overlapping its bottom by 7.
+fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+    draw_minecraft_logo(atlas, batch, w);
+    draw_static_edition(atlas, batch, edition_rect(w));
 }
 
 #[derive(Default)]
@@ -136,6 +145,7 @@ struct Edition3d {
     yaw_deg: f32,
     pitch_deg: f32,
     last_frame: Option<std::time::Instant>,
+    last_upload: Option<std::time::Instant>,
     uploaded: Option<(u64, f32, f32)>,
     scratch: crate::title_edition::Scratch,
 }
@@ -992,14 +1002,8 @@ impl Title {
         h: f32,
         cursor: (f32, f32),
     ) {
-        batch.sprite_region(
-            atlas,
-            "gui/title/minecraft",
-            [(w / 2.0).floor() - 128.0, 30.0, 256.0, 44.0],
-            256.0,
-            64.0,
-        );
-        let edition_rect = [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0];
+        draw_minecraft_logo(atlas, batch, w);
+        let rect = edition_rect(w);
         let Some((palette, live_rect)) = atlas.edition_palette.zip(
             atlas
                 .sprites
@@ -1007,16 +1011,10 @@ impl Title {
                 .copied(),
         ) else {
             self.edition_button.set([0.0; 4]);
-            batch.sprite_region(
-                atlas,
-                crate::title_edition::SPRITE,
-                edition_rect,
-                128.0,
-                16.0,
-            );
+            draw_static_edition(atlas, batch, rect);
             return;
         };
-        self.edition_button.set(edition_rect);
+        self.edition_button.set(rect);
         let mut state = self.edition_3d.borrow_mut();
         let now = std::time::Instant::now();
         let raw_dt = state
@@ -1030,12 +1028,19 @@ impl Title {
         let dt = raw_dt.min(0.1);
         let strength =
             crate::title_edition::reactivity(self.started.elapsed().as_secs_f32(), state.awake);
-        let cx = edition_rect[0] + edition_rect[2] * 0.5;
-        let cy = edition_rect[1] + edition_rect[3] * 0.5;
-        let nx = ((cursor.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
-        let ny = ((cursor.1 - cy) / (h * 0.5).max(1.0)).clamp(-1.0, 1.0);
-        let target_yaw = nx * crate::title_edition::MAX_YAW_DEG * strength;
-        let target_pitch = ny * crate::title_edition::MAX_PITCH_DEG * strength;
+        let target: Option<(f32, f32)> = Some(cursor);
+        let (target_yaw, target_pitch) = if let Some(ptr) = target {
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            let nx = ((ptr.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
+            let ny = ((ptr.1 - cy) / (h * 0.5).max(1.0)).clamp(-1.0, 1.0);
+            (
+                nx * crate::title_edition::MAX_YAW_DEG * strength,
+                ny * crate::title_edition::MAX_PITCH_DEG * strength,
+            )
+        } else {
+            (0.0, 0.0)
+        };
         if dt > 0.0 {
             let alpha = 1.0 - (-dt * 8.0).exp();
             state.yaw_deg += (target_yaw - state.yaw_deg) * alpha;
@@ -1046,22 +1051,20 @@ impl Title {
             state.pitch_deg = 0.0;
         }
         if state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 {
-            batch.sprite_region(
-                atlas,
-                crate::title_edition::SPRITE,
-                edition_rect,
-                128.0,
-                16.0,
-            );
+            draw_static_edition(atlas, batch, rect);
             return;
         }
         let needs_upload = match state.uploaded {
-            Some((rev, prev_yaw, prev_pitch)) => {
-                rev != atlas.revision
-                    || (prev_yaw - state.yaw_deg).abs() > 0.008
-                    || (prev_pitch - state.pitch_deg).abs() > 0.008
-            }
             None => true,
+            Some((rev, _, _)) if rev != atlas.revision => true,
+            Some((_, prev_yaw, prev_pitch)) => {
+                let moved = (prev_yaw - state.yaw_deg).abs() > 0.008
+                    || (prev_pitch - state.pitch_deg).abs() > 0.008;
+                moved
+                    && state
+                        .last_upload
+                        .is_none_or(|t| now.saturating_duration_since(t) >= LIVE_UPLOAD_INTERVAL)
+            }
         };
         if needs_upload {
             let (yaw, pitch) = (state.yaw_deg, state.pitch_deg);
@@ -1075,13 +1078,14 @@ impl Title {
                 rgba,
             });
             state.uploaded = Some((atlas.revision, yaw, pitch));
+            state.last_upload = Some(now);
         }
         let pad_gui = crate::title_edition::LIVE_PAD as f32 / 4.0;
         batch.sprite_scaled(
             atlas,
             crate::title_edition::LIVE_SPRITE,
-            edition_rect[0] - pad_gui,
-            edition_rect[1] - pad_gui,
+            rect[0] - pad_gui,
+            rect[1] - pad_gui,
             crate::title_edition::LIVE_WIDTH as f32 / 4.0,
             crate::title_edition::LIVE_HEIGHT as f32 / 4.0,
             u32::MAX,
