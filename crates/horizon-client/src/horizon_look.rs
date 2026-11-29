@@ -4,7 +4,7 @@
 //! Its own module so it can leave the engine crate as a pure file move, for the official
 //! executable to call.
 use horizon_client::menu_style::{
-    Fonts, MenuStyle, OverlayColours, SettingsColours, Sizes, Surfaces,
+    Fonts, MenuStyle, Motion, OverlayColours, SettingsColours, Sizes, Surfaces,
 };
 use horizon_theme as theme;
 
@@ -65,5 +65,9 @@ pub(crate) fn give() {
             mono: theme::fonts::GEIST_MONO,
         }),
         surfaces: Surfaces::Flat,
+        motion: Motion {
+            ms: theme::MOVE.ms,
+            curve: theme::MOVE.curve,
+        },
     });
 }
