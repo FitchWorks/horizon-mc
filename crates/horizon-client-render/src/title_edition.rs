@@ -466,58 +466,33 @@ struct Mesh {
 
 impl Mesh {
     fn parse(text: &str) -> Self {
+        let parsed = horizon_assets::obj::parse_obj(text).expect("built-in rust_edition.obj");
         let mut verts = Vec::new();
-        let mut quads = Vec::new();
-        let mut cur_mtl = Mtl::Face;
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            match parts.next() {
-                Some("v") => {
-                    let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next())
-                    else {
-                        continue;
-                    };
-                    if let (Ok(x), Ok(y), Ok(z)) =
-                        (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>())
-                    {
-                        verts.push(DVec3::new(x, y, z));
-                    }
-                }
-                Some("usemtl") => {
-                    cur_mtl = match parts.next() {
-                        Some("highlight") => Mtl::Highlight,
-                        Some("rim") => Mtl::Rim,
-                        Some("extrusion") => Mtl::Extrusion,
-                        Some("edge") => Mtl::Edge,
-                        _ => Mtl::Face,
-                    };
-                }
-                Some("f") => {
-                    let mut idx = [0usize; 4];
-                    let mut count = 0;
-                    for tok in parts.take(4) {
-                        let Some(first) = tok.split('/').next() else {
-                            break;
-                        };
-                        let Ok(parsed) = first.parse::<usize>() else {
-                            break;
-                        };
-                        let Some(zero_based) = parsed.checked_sub(1) else {
-                            break;
-                        };
-                        idx[count] = zero_based;
-                        count += 1;
-                    }
-                    if count == 4 {
-                        quads.push((cur_mtl, idx));
-                    }
-                }
-                _ => {}
-            }
+        let mut vert_map: HashMap<[u32; 3], usize> = HashMap::new();
+        let mut quads = Vec::with_capacity(parsed.faces.len());
+        for face in parsed.faces {
+            let mtl = match face.material.as_str() {
+                "highlight" => Mtl::Highlight,
+                "rim" => Mtl::Rim,
+                "extrusion" => Mtl::Extrusion,
+                "edge" => Mtl::Edge,
+                _ => Mtl::Face,
+            };
+            let idx = face.vertices.map(|v| {
+                let key = v
+                    .position
+                    .map(|c| if c == 0.0 { 0.0f32 } else { c }.to_bits());
+                *vert_map.entry(key).or_insert_with(|| {
+                    let i = verts.len();
+                    verts.push(DVec3::new(
+                        f64::from(v.position[0]),
+                        f64::from(v.position[1]),
+                        f64::from(v.position[2]),
+                    ));
+                    i
+                })
+            });
+            quads.push((mtl, idx));
         }
 
         // Silhouette-only 3D boxes matching the connected black pockets in vanilla's
