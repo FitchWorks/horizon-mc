@@ -2281,6 +2281,12 @@ pub fn drawn_textures_picking(
             .filter(|_| paints_with_jem(&all_layers, i, body_keys));
         push(&mut names, custom, layer.texture.to_string());
     }
+    if let Some((model, texture, _)) = energy_swirl(m, 0.0) {
+        let custom = (!cem.is_empty())
+            .then(|| cem.layer_picked(model, pick(model)))
+            .flatten();
+        push(&mut names, custom, texture.to_owned());
+    }
     names
 }
 /// The texture a model drawn as `custom` takes: the `.jem`'s when the atlas has it, else
@@ -2294,6 +2300,34 @@ fn cem_texture<'a>(
         .and_then(|c| c.texture_for(vanilla))
         .filter(|t| atlas(t).is_some())
         .unwrap_or(vanilla)
+}
+/// Custom entity model layer `key` as `m` draws it, falling back to `m`'s vanilla layer.
+fn resolve_layer<'a>(
+    cem: &'a super::cem::CemModels,
+    m: &'a Mob,
+    key: &str,
+) -> Option<(Option<&'a super::cem::CemLayer>, &'a std::sync::Arc<Part>)> {
+    let custom = (!cem.is_empty()).then(|| cem.layer_of(key, m)).flatten();
+    let part = match custom {
+        Some(custom) => &custom.model,
+        None => m.kind.layer(key)?,
+    };
+    Some((custom, part))
+}
+/// Resets `poses` onto `part`, applies vanilla animations, then any custom CEM animation.
+fn pose_layer(
+    part: &Part,
+    custom: Option<&super::cem::CemLayer>,
+    m: &Mob,
+    s: &anim::State,
+    data: &MobData,
+    poses: &mut Poses,
+) {
+    poses.reset(part);
+    anim::setup(m, s, poses, &data.animations);
+    if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
+        animation.run(m, s, poses);
+    }
 }
 /// Whether `layers[i]` is the layer its model's `.jem` was made for, so the `.jem`'s texture
 /// paints it: the first drawn with that model (`sheep#wool`, a wolf's armour). Later layers
@@ -2335,13 +2369,7 @@ fn posed_body(
             .unwrap_or_else(|| m.kind.model.clone()),
     };
     let mut poses = Poses::pooled();
-    poses.reset(&model);
-    anim::setup(m, &s, &mut poses, &data.animations);
-    if let Some(c) = custom
-        && let Some(animation) = &c.animation
-    {
-        animation.run(m, &s, &mut poses);
-    }
+    pose_layer(&model, custom, m, &s, data, &mut poses);
     let anchors = custom.map_or(Vec::new(), |c| c.anchors.clone());
     (model, poses, anchors)
 }
@@ -2454,7 +2482,6 @@ fn render_visible(
     let custom_body = (!cem.is_empty())
         .then(|| cem.layer_of(cem_key, m))
         .flatten();
-    let body_animation = custom_body.and_then(|c| c.animation.as_ref());
     let model = match custom_body {
         Some(custom) => custom.model.clone(),
         // 3D skin layers: the player's own outer layer, one slab per painted
@@ -2509,11 +2536,7 @@ fn render_visible(
         atlas(emissive.overlay(drawn)?)
     };
     let mut poses = Poses::pooled();
-    poses.reset(&model);
-    anim::setup(m, &s, &mut poses, &data.animations);
-    if let Some(animation) = body_animation {
-        animation.run(m, &s, &mut poses);
-    }
+    pose_layer(&model, custom_body, m, &s, data, &mut poses);
     let mut all_layers = layers(m, s.age, worn);
     // WardenRenderer: the translucent emissive layers fade with the animations. They are
     // `LivingEntityEmissiveLayer`s that aren't `alwaysVisible`: none on an invisible body.
@@ -2651,9 +2674,9 @@ fn render_visible(
     let body_keys = [&*model_key, cem_key];
     let shown = shown_equipment();
     for (i, layer) in all_layers.iter().enumerate() {
-        let custom = (!cem.is_empty())
-            .then(|| cem.layer_of(&layer.model, m))
-            .flatten();
+        let Some((custom, part)) = resolve_layer(&cem, m, &layer.model) else {
+            continue;
+        };
         // `layer.texture` stays the vanilla name (the villager hats below look for its
         // `/type/` folder).
         let texture = cem_texture(
@@ -2661,13 +2684,6 @@ fn render_visible(
             &layer.texture,
             atlas,
         );
-        let part = match custom {
-            Some(custom) => custom.model.clone(),
-            None => match m.kind.layer(&layer.model) {
-                Some(part) => part.clone(),
-                None => continue,
-            },
-        };
         let Some((drawn, uv)) = sprite(texture).or_else(|| Some((texture, atlas(texture)?))) else {
             continue;
         };
@@ -2688,7 +2704,7 @@ fn render_visible(
             true
         };
         let reuse_body =
-            custom.is_none() && custom_body.is_none() && std::sync::Arc::ptr_eq(&part, &model);
+            custom.is_none() && custom_body.is_none() && std::sync::Arc::ptr_eq(part, &model);
         let active_poses: &Poses = if reuse_body && type_hat_shown {
             // A layer over the body's own model with its hat visible (spider eyes,
             // villager profession/level, collars): reuse body_poses directly with zero copy.
@@ -2698,11 +2714,7 @@ fn render_visible(
             if reuse_body {
                 lp.copy_from(&poses);
             } else {
-                lp.reset(&part);
-                anim::setup(m, &s, lp, &data.animations);
-                if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
-                    animation.run(m, &s, lp);
-                }
+                pose_layer(part, custom, m, &s, data, lp);
             }
             if !type_hat_shown {
                 lp.visible("head", false);
@@ -2741,7 +2753,7 @@ fn render_visible(
         let first_job = skin.as_deref().map(|skin| skin.frame.jobs.len());
         put(
             &mut skin,
-            &part,
+            part,
             base,
             active_poses,
             uv,
@@ -2754,7 +2766,7 @@ fn render_visible(
         if let Some(glow) = emissive_uv(drawn) {
             put(
                 &mut skin,
-                &part,
+                part,
                 base,
                 active_poses,
                 glow,
@@ -2801,12 +2813,14 @@ fn render_visible(
     }
     // EnergySwirlLayer: the armour model, additive, scrolling over the sprite.
     if let Some((model, texture, x_offset)) = energy_swirl(m, s.age)
-        && let Some(part) = m.kind.layer(model)
-        && let Some([u0, v0, u1, v1]) = atlas(texture)
+        && let Some((custom, part)) = resolve_layer(&cem, m, model)
+        && let Some((_, [u0, v0, u1, v1])) = {
+            let texture = cem_texture(custom, texture, atlas);
+            sprite(texture).or_else(|| Some((texture, atlas(texture)?)))
+        }
     {
         let lp = layer_poses.get_or_insert_with(Poses::pooled);
-        lp.reset(part);
-        anim::setup(m, &s, lp, &data.animations);
+        pose_layer(part, custom, m, &s, data, lp);
         // `RenderTypes.energySwirl`'s texture offset, as the sprite-local UV.
         let (du, dv) = (x_offset % 1.0, s.age * 0.01 % 1.0);
         let start = out.len();
@@ -4890,6 +4904,114 @@ mod emissive_tests {
         assert_eq!(out.len(), 12, "body, armour, armour's glow");
         assert!(out[..8].iter().all(|v| v.light == 7));
         assert!(out[8..].iter().all(|v| v.light == FULL_BRIGHT));
+    }
+
+    #[test]
+    fn charged_creeper_energy_swirl_uses_selected_cem_model_variant() {
+        let mut m = silverfish();
+        let k = Arc::make_mut(&mut m.kind);
+        k.species = Species::Creeper;
+        k.id = "minecraft:creeper".into();
+        k.texture = "entity/creeper/creeper".into();
+        k.layers.insert(
+            "creeper#armor".into(),
+            Arc::new(Part {
+                name: "root".into(),
+                pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                polygons: Vec::new(),
+                children: vec![Part {
+                    name: "head".into(),
+                    pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    polygons: Vec::new(),
+                    children: Vec::new(),
+                }],
+            }),
+        );
+        m.extra.charged = true;
+
+        let root = std::env::temp_dir().join(format!("horizon-swirl-cem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cem_dir = root.join("assets/minecraft/optifine/cem");
+        std::fs::create_dir_all(&cem_dir).unwrap();
+        std::fs::write(cem_dir.join("creeper_charge.jem"), r#"{"models": []}"#).unwrap();
+        std::fs::write(cem_dir.join("creeper_charge.properties"), "models.1=2\n").unwrap();
+        std::fs::write(
+            cem_dir.join("creeper_charge2.jem"),
+            r#"{
+                "texture": "creeper_charge2.png",
+                "models": [{
+                    "part": "head",
+                    "boxes": [
+                        {"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]},
+                        {"coordinates": [2, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}
+                    ]
+                }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(cem_dir.join("creeper_charge2.png"), b"").unwrap();
+
+        let source = horizon_assets::resource_source::ResourceSource::directory(root.clone());
+        let types = [("minecraft:creeper".into(), m.kind.clone())].into();
+        let cem = crate::mobs::cem::CemModels::load(&source, &types);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mob_data = data(&[]);
+        *mob_data.cem.write().unwrap() = Arc::new(cem);
+        let seen = crate::mobs::random_textures::Seen {
+            biome: None,
+            y: 64,
+            blocks: Vec::new(),
+            moon_phase: 0,
+            day_time: 0,
+            weather: horizon_optifine::random::Weather::Clear,
+        };
+        {
+            let textures = mob_data.random_textures.read().unwrap();
+            crate::mobs::random_textures::choose(
+                &mut m,
+                &textures,
+                &mob_data,
+                &Default::default(),
+                Some(seen),
+                0,
+                &|_| None,
+            );
+        }
+
+        assert!(
+            drawn_textures(&m, &mob_data, &Default::default())
+                .contains(&"minecraft:optifine/cem/creeper_charge2".to_owned())
+        );
+
+        let atlas = |name: &str| match name {
+            "entity/creeper/creeper" => Some([0.0, 0.0, 0.5, 0.5]),
+            "entity/creeper/creeper_armor" => Some([0.0, 0.5, 0.5, 1.0]),
+            "minecraft:optifine/cem/creeper_charge2" => Some([0.5, 0.5, 1.0, 1.0]),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        render_with(
+            &m,
+            0.0,
+            glam::DVec3::ZERO,
+            &atlas,
+            0,
+            &mob_data,
+            &Default::default(),
+            &[],
+            &mut out,
+        );
+        let swirl: Vec<&Vertex> = out
+            .iter()
+            .filter(|v| v.layer == crate::gfx::ENERGY_SWIRL_OVERLAY)
+            .collect();
+        assert_eq!(swirl.len(), 48);
+        assert!(
+            swirl
+                .iter()
+                .all(|v| v.light == crate::breaking::stage_light([0.5, 0.5]))
+        );
     }
 }
 
