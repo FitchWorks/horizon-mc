@@ -5,9 +5,10 @@
 //! time it is replaced with a 3D render of Horizon's clean-room glyph geometry
 //! (`rust_edition.obj`), shaded in the palette sampled from the player's own
 //! texture and framed with a uniform 4-texel screen-space outline and inner
-//! bridge seals matching vanilla's look at rest. Clicking the banner (or leaving
-//! the title screen idle past a minute) wakes subtle cursor-following 3D
-//! parallax. A resource pack's own `edition.png` stays untouched.
+//! bridge seals matching vanilla's look at rest. When the `titleBannerParallax`
+//! Extra is enabled, leaving the main title screen idle past a minute wakes
+//! subtle cursor-following 3D parallax. A resource pack's own `edition.png`
+//! stays untouched.
 
 use glam::DVec3;
 use std::collections::HashMap;
@@ -596,21 +597,25 @@ pub fn rust_edition_with_palette(
     Some((rgba, palette))
 }
 
+static LIVE_UPLOAD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Invalidate cached live-banner uploads across active title screens when a
+/// renderer or device rebuild clears runtime atlas slots.
+pub fn reset_live_uploads() {
+    LIVE_UPLOAD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn live_upload_epoch() -> u64 {
+    LIVE_UPLOAD_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reactivity weight in `[0.0, 1.0]` for the title screen's 3D parallax:
-/// clicking wakes full reactivity immediately; otherwise the banner holds
-/// completely still for `IDLE_DELAY_SECS` before easing smoothly into motion.
-pub fn reactivity(elapsed_secs: f32, awake: bool) -> f32 {
-    if awake {
-        return 1.0;
-    }
-    if !elapsed_secs.is_finite() {
+/// holds completely still for `IDLE_DELAY_SECS` before easing smoothly into motion.
+pub fn reactivity(idle_secs: f32) -> f32 {
+    if !idle_secs.is_finite() {
         return 0.0;
     }
-    smoothstep(
-        IDLE_DELAY_SECS,
-        IDLE_DELAY_SECS + IDLE_RAMP_SECS,
-        elapsed_secs,
-    )
+    smoothstep(IDLE_DELAY_SECS, IDLE_DELAY_SECS + IDLE_RAMP_SECS, idle_secs)
 }
 
 /// Render the clean-room 3D `"RUST EDITION"` mesh at `(yaw_deg, pitch_deg)`
@@ -906,14 +911,13 @@ mod tests {
     }
 
     #[test]
-    fn reactivity_idle_ramp_and_wake() {
-        assert_eq!(reactivity(0.0, false), 0.0);
-        assert_eq!(reactivity(60.0, false), 0.0);
-        let mid = reactivity(150.0, false);
+    fn reactivity_idle_ramp() {
+        assert_eq!(reactivity(0.0), 0.0);
+        assert_eq!(reactivity(60.0), 0.0);
+        let mid = reactivity(150.0);
         assert!((mid - 0.5).abs() < 1e-5, "expected ~0.5 at 150s, got {mid}");
-        assert_eq!(reactivity(240.0, false), 1.0);
-        assert_eq!(reactivity(400.0, false), 1.0);
-        assert_eq!(reactivity(0.0, true), 1.0);
+        assert_eq!(reactivity(240.0), 1.0);
+        assert_eq!(reactivity(400.0), 1.0);
     }
 
     #[test]
@@ -961,6 +965,21 @@ mod tests {
         ];
         assert!(ordered.iter().all(|c| c[3] == 255));
         assert!(ordered.windows(2).all(|w| lum(w[0]) > lum(w[1])));
+        // Check `"EDITION"` opaque silhouette overlap against vanilla `edition.png`.
+        let (mut inter, mut uni) = (0usize, 0usize);
+        for y in 0..HEIGHT {
+            for x in 208..WIDTH {
+                let i = (y * WIDTH + x) * 4;
+                let a = out[i + 3] > 0;
+                let b = pixels[i + 3] > 0;
+                inter += usize::from(a && b);
+                uni += usize::from(a || b);
+            }
+        }
+        assert!(
+            uni > 0 && inter * 100 >= uni * 95,
+            "EDITION IoU {inter}/{uni}"
+        );
         let mut edited = pixels.clone();
         edited[3] ^= 1;
         assert!(rust_edition(w, h, &edited).is_none());

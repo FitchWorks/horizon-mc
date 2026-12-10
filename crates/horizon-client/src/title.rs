@@ -141,13 +141,12 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
 
 #[derive(Default)]
 struct Edition3d {
-    awake: bool,
     main_secs: f32,
     yaw_deg: f32,
     pitch_deg: f32,
     last_frame: Option<std::time::Instant>,
     last_upload: Option<std::time::Instant>,
-    uploaded: Option<(u64, f32, f32)>,
+    uploaded: Option<(u64, u64, f32, f32)>,
     scratch: crate::title_edition::Scratch,
 }
 
@@ -490,8 +489,8 @@ pub struct Title {
     warning_check: Cell<[f32; 4]>,
     /// The bottom notice's `PlainTextButton` as last drawn: x, y, width, height.
     credits_button: Cell<[f32; 4]>,
-    /// The interactive "RUST EDITION" banner as last drawn: x, y, width, height.
-    edition_button: Cell<[f32; 4]>,
+    /// Gates idle 3D cursor parallax via the off-by-default `titleBannerParallax` Extra.
+    title_banner_parallax: Cell<bool>,
     edition_3d: RefCell<Edition3d>,
     /// `Minecraft.allowsMultiplayer()` once the account's attributes are known.
     pub allows_multiplayer: bool,
@@ -962,7 +961,7 @@ impl Title {
             message_lines: Cell::new(1),
             warning_check: Cell::new([0.0; 4]),
             credits_button: Cell::new([0.0; 4]),
-            edition_button: Cell::new([0.0; 4]),
+            title_banner_parallax: Cell::new(false),
             edition_3d: RefCell::new(Edition3d::default()),
             allows_multiplayer: true,
             multiplayer_disabled: "title.multiplayer.disabled",
@@ -997,8 +996,8 @@ impl Title {
     }
     /// Clear the live 3D banner's upload record so the next title draw re-uploads it
     /// after a renderer or device rebuild clears runtime atlas slots.
-    pub fn forget_edition_upload(&self) {
-        self.edition_3d.borrow_mut().uploaded = None;
+    pub fn set_title_banner_parallax(&self, enabled: bool) {
+        self.title_banner_parallax.set(enabled);
     }
 
     pub(super) fn draw_main_logo(
@@ -1017,11 +1016,9 @@ impl Title {
                 .get(crate::title_edition::LIVE_SPRITE)
                 .copied(),
         ) else {
-            self.edition_button.set([0.0; 4]);
             draw_static_edition(atlas, batch, rect);
             return;
         };
-        self.edition_button.set(rect);
         let mut state = self.edition_3d.borrow_mut();
         let now = std::time::Instant::now();
         let raw_dt = state
@@ -1036,20 +1033,13 @@ impl Title {
             state.main_secs += raw_dt;
         }
         let dt = raw_dt.min(0.1);
-        let strength = crate::title_edition::reactivity(state.main_secs, state.awake);
-        let target: Option<(f32, f32)> = Some(cursor);
-        let (target_yaw, target_pitch) = if let Some(ptr) = target {
-            let cx = rect[0] + rect[2] * 0.5;
-            let cy = rect[1] + rect[3] * 0.5;
-            let nx = ((ptr.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
-            let ny = ((ptr.1 - cy) / (h * 0.5).max(1.0)).clamp(-1.0, 1.0);
-            (
-                nx * crate::title_edition::MAX_YAW_DEG * strength,
-                ny * crate::title_edition::MAX_PITCH_DEG * strength,
-            )
-        } else {
-            (0.0, 0.0)
-        };
+        let strength = crate::title_edition::reactivity(state.main_secs);
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+        let nx = ((cursor.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        let ny = ((cursor.1 - cy) / (h * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        let target_yaw = nx * crate::title_edition::MAX_YAW_DEG * strength;
+        let target_pitch = ny * crate::title_edition::MAX_PITCH_DEG * strength;
         if dt > 0.0 {
             let alpha = 1.0 - (-dt * 8.0).exp();
             state.yaw_deg += (target_yaw - state.yaw_deg) * alpha;
@@ -1063,10 +1053,11 @@ impl Title {
             draw_static_edition(atlas, batch, rect);
             return;
         }
+        let epoch = crate::title_edition::live_upload_epoch();
         let needs_upload = match state.uploaded {
             None => true,
-            Some((rev, _, _)) if rev != atlas.revision => true,
-            Some((_, prev_yaw, prev_pitch)) => {
+            Some((rev, prev_epoch, _, _)) if rev != atlas.revision || prev_epoch != epoch => true,
+            Some((_, _, prev_yaw, prev_pitch)) => {
                 let moved = (prev_yaw - state.yaw_deg).abs() > 0.008
                     || (prev_pitch - state.pitch_deg).abs() > 0.008;
                 moved
@@ -1086,7 +1077,7 @@ impl Title {
                 height: crate::title_edition::LIVE_HEIGHT as u32,
                 rgba,
             });
-            state.uploaded = Some((atlas.revision, yaw, pitch));
+            state.uploaded = Some((atlas.revision, epoch, yaw, pitch));
             state.last_upload = Some(now);
         }
         // Atlas texels are 4x GUI px; shifting by -LIVE_PAD/4 keeps neutral aligned with SPRITE.
@@ -2587,12 +2578,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             let [bx, by, bw, bh] = self.credits_button.get();
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 return (Action::Credits, true);
-            }
-            // Hit-test directly instead of widgets::record so the banner stays an easter egg, not a focus stop.
-            let [ex, ey, ew, eh] = self.edition_button.get();
-            if ew > 0.0 && (ex..ex + ew).contains(&x) && (ey..ey + eh).contains(&y) {
-                self.edition_3d.borrow_mut().awake = true;
-                return (Action::None, false);
             }
         }
         let hit = self
@@ -4593,7 +4578,7 @@ mod classic_tests {
     }
 
     #[test]
-    fn clicking_edition_banner_wakes_live_3d_patches() {
+    fn edition_banner_idle_parallax_respects_extras_toggle() {
         let root = Path::new("/nonexistent/horizon-test-resources");
         let mut atlas = HudAtlas::build(
             &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
@@ -4625,7 +4610,23 @@ mod classic_tests {
         );
         atlas.edition_palette = Some(crate::title_edition::Palette::sample(&[]));
 
-        let mut title = Title::new(PathBuf::new(), root, "");
+        // Off by default: stays static even past the idle threshold.
+        let title = Title::new(PathBuf::new(), root, "");
+        title.edition_3d.borrow_mut().main_secs = 240.0;
+        let mut default_off = HudBatch::scratch([1920, 1080]);
+        title.draw(
+            &atlas,
+            &mut default_off,
+            (1920.0, 200.0),
+            true,
+            &mut |_, _| {},
+        );
+        assert!(default_off.patches.is_empty());
+        assert_eq!(default_off.vertices[6].uv, [0.0, 0.0]);
+
+        // Enabled via Extra, but idle < 60s and long away-gaps stay static.
+        title.edition_3d.borrow_mut().main_secs = 0.0;
+        title.set_title_banner_parallax(true);
         let mut resting = HudBatch::scratch([1920, 1080]);
         let size = (resting.width, resting.height);
         title.draw(&atlas, &mut resting, (1920.0, 200.0), true, &mut |_, _| {});
@@ -4640,10 +4641,13 @@ mod classic_tests {
         assert!(returned.patches.is_empty());
         assert!(title.edition_3d.borrow().main_secs < 1.0);
 
+        // Reaching full idle on the main screen wakes 3D cursor parallax without a click.
         let cx = (size.0 / 2.0).floor();
-        assert_eq!(title.click(cx, 74.0, size), (Action::None, false));
-        title.edition_3d.borrow_mut().last_frame =
-            Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.main_secs = 240.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        }
 
         let mut tilted = HudBatch::scratch([1920, 1080]);
         title.draw(&atlas, &mut tilted, (1920.0, 200.0), true, &mut |_, _| {});
@@ -4672,20 +4676,20 @@ mod classic_tests {
             st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(5));
             st.last_upload = Some(std::time::Instant::now());
         }
-        title.forget_edition_upload();
+        crate::title_edition::reset_live_uploads();
         let mut rebuilt = HudBatch::scratch([1920, 1080]);
         title.draw(&atlas, &mut rebuilt, (1920.0, 200.0), true, &mut |_, _| {});
         assert_eq!(rebuilt.patches.len(), 1);
 
-        // Custom packs (`edition_palette == None`) stay untouched on click.
+        // Custom packs (`edition_palette == None`) stay static even when Extra is enabled.
         atlas.edition_palette = None;
-        let mut custom = Title::new(PathBuf::new(), root, "");
-        let mut before = HudBatch::scratch([1920, 1080]);
-        custom.draw(&atlas, &mut before, (1920.0, 200.0), true, &mut |_, _| {});
-        custom.click(cx, 74.0, size);
-        assert!(!custom.edition_3d.borrow().awake);
-        custom.edition_3d.borrow_mut().last_frame =
-            Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        let custom = Title::new(PathBuf::new(), root, "");
+        custom.set_title_banner_parallax(true);
+        {
+            let mut st = custom.edition_3d.borrow_mut();
+            st.main_secs = 240.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        }
         let mut after = HudBatch::scratch([1920, 1080]);
         custom.draw(&atlas, &mut after, (1920.0, 200.0), true, &mut |_, _| {});
         assert!(after.patches.is_empty());
