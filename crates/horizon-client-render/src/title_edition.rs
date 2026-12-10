@@ -917,6 +917,28 @@ mod tests {
     }
 
     #[test]
+    fn samples_all_six_palette_bands() {
+        let h_px = [230u8, 224, 220, 255];
+        let f_px = [184u8, 178, 176, 255];
+        let r_px = [132u8, 128, 126, 255];
+        let x_px = [58u8, 54, 52, 255];
+        let e_px = [32u8, 30, 28, 255];
+        let o_px = [9u8, 8, 7, 255];
+        let skip = [250u8, 0, 0, 254];
+        let mut pixels = Vec::new();
+        for p in [h_px, f_px, r_px, x_px, e_px, o_px, skip, skip] {
+            pixels.extend_from_slice(&p);
+        }
+        let p = Palette::sample(&pixels);
+        assert_eq!(p.highlight, h_px);
+        assert_eq!(p.face, f_px);
+        assert_eq!(p.rim, r_px);
+        assert_eq!(p.extrusion, x_px);
+        assert_eq!(p.edge, e_px);
+        assert_eq!(p.outline, o_px);
+    }
+
+    #[test]
     fn prepared_vanilla_edition() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -929,6 +951,16 @@ mod tests {
             rust_edition_with_palette(w, h, &pixels).expect("vanilla's edition.png");
         assert_eq!(out.len(), WIDTH * HEIGHT * 4);
         assert_eq!(palette.face, VANILLA_FACE);
+        let ordered = [
+            palette.highlight,
+            palette.face,
+            palette.rim,
+            palette.extrusion,
+            palette.edge,
+            palette.outline,
+        ];
+        assert!(ordered.iter().all(|c| c[3] == 255));
+        assert!(ordered.windows(2).all(|w| lum(w[0]) > lum(w[1])));
         let mut edited = pixels.clone();
         edited[3] ^= 1;
         assert!(rust_edition(w, h, &edited).is_none());

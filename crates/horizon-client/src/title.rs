@@ -142,6 +142,7 @@ fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
 #[derive(Default)]
 struct Edition3d {
     awake: bool,
+    main_secs: f32,
     yaw_deg: f32,
     pitch_deg: f32,
     last_frame: Option<std::time::Instant>,
@@ -994,6 +995,12 @@ impl Title {
             reopen_data_packs: false,
         }
     }
+    /// Clear the live 3D banner's upload record so the next title draw re-uploads it
+    /// after a renderer or device rebuild clears runtime atlas slots.
+    pub fn forget_edition_upload(&self) {
+        self.edition_3d.borrow_mut().uploaded = None;
+    }
+
     pub(super) fn draw_main_logo(
         &self,
         atlas: &HudAtlas,
@@ -1022,12 +1029,14 @@ impl Title {
             .replace(now)
             .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
         if raw_dt > 0.5 {
-            // Returning from another screen or pause forces a fresh live upload.
+            // Returning from another screen or pause forces a fresh live upload
+            // without counting away-time toward the main-screen idle ramp.
             state.uploaded = None;
+        } else {
+            state.main_secs += raw_dt;
         }
         let dt = raw_dt.min(0.1);
-        let strength =
-            crate::title_edition::reactivity(self.started.elapsed().as_secs_f32(), state.awake);
+        let strength = crate::title_edition::reactivity(state.main_secs, state.awake);
         let target: Option<(f32, f32)> = Some(cursor);
         let (target_yaw, target_pitch) = if let Some(ptr) = target {
             let cx = rect[0] + rect[2] * 0.5;
@@ -4623,6 +4632,14 @@ mod classic_tests {
         assert!(resting.patches.is_empty());
         assert_eq!(resting.vertices[6].uv, [0.0, 0.0]);
 
+        // Time spent away on another screen (e.g., Options) must not advance the idle ramp.
+        title.edition_3d.borrow_mut().last_frame =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(300));
+        let mut returned = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut returned, (1920.0, 200.0), true, &mut |_, _| {});
+        assert!(returned.patches.is_empty());
+        assert!(title.edition_3d.borrow().main_secs < 1.0);
+
         let cx = (size.0 / 2.0).floor();
         assert_eq!(title.click(cx, 74.0, size), (Action::None, false));
         title.edition_3d.borrow_mut().last_frame =
@@ -4648,6 +4665,17 @@ mod classic_tests {
         assert_eq!(tilted.vertices[6].pos, [cx - 68.0, 63.0]);
         assert_eq!(tilted.vertices[8].pos, [cx + 68.0, 87.0]);
         assert_eq!(tilted.vertices[6].uv, [0.25, 0.5]);
+
+        // Forgetting atlas slots (device rebuild) forces a re-upload even while stationary.
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(5));
+            st.last_upload = Some(std::time::Instant::now());
+        }
+        title.forget_edition_upload();
+        let mut rebuilt = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut rebuilt, (1920.0, 200.0), true, &mut |_, _| {});
+        assert_eq!(rebuilt.patches.len(), 1);
 
         // Custom packs (`edition_palette == None`) stay untouched on click.
         atlas.edition_palette = None;

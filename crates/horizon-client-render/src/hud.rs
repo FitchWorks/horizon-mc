@@ -1604,6 +1604,12 @@ impl HudAtlas {
             }
         }
         // The title screen's "JAVA EDITION" banner reads "RUST EDITION".
+        // Disable the live overlay if horizon-extras is off or a pack claims LIVE_SPRITE.
+        let live_edition = crate::options_ui::HORIZON_EXTRAS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !images
+                .iter()
+                .any(|i| i.0 == crate::title_edition::LIVE_SPRITE);
         let edition_palette = if let Some(edition) = images
             .iter_mut()
             .find(|i| i.0 == crate::title_edition::SPRITE)
@@ -1611,7 +1617,7 @@ impl HudAtlas {
                 crate::title_edition::rust_edition_with_palette(edition.1, edition.2, &edition.3)
         {
             edition.3 = pixels;
-            Some(palette)
+            live_edition.then_some(palette)
         } else {
             None
         };

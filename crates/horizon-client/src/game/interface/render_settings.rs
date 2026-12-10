@@ -297,6 +297,9 @@ impl Game<'_> {
         self.kept_block_entities.get_mut().clear();
         // Mods' dynamic textures keep their names: only their pixels go up again.
         self.dynamic_textures.forget_uploads();
+        if let Some(title) = &self.menu.title {
+            title.forget_edition_upload();
+        }
         horizon_client::ui_theme::reset_atlas();
     }
 
