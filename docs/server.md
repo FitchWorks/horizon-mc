@@ -31,8 +31,8 @@ The dedicated server is the game itself, run headless:
   online. It supports `pause-when-empty-seconds`, `player-idle-timeout` and the autosave.
 - **Console (stdin).** `stop`, `save-all`, `save-on`/`save-off`, `list [uuids]`, `op`/`deop`,
   `whitelist on|off|list|reload|add|remove`, `ban`, `ban-ip`, `pardon`, `pardon-ip`, `banlist`, `kick` and
-  `say` behave as in `DedicatedServer`. `tempban <player> <duration> [reason]` is Horizon's own: a ban that
-  ends by itself ([hosting](hosting.md#temporary-bans)). Every other command goes to the game's own dispatcher as the
+  `say` behave as in `DedicatedServer`. Mutes and temporary bans come from a server mod
+  ([mutes and temporary bans](mutes.md)). Every other command goes to the game's own dispatcher as the
   server (permission level 4). The log follows vanilla's Log4j pattern, in `logs/latest.log` and on stdout.
 - **Player names.** `usercache.json` in the universe folder works as vanilla's `CachedUserNameToIdResolver`.
   Players are added when they join and kept for a month, and the file keeps the 1000 most recently used,
@@ -555,6 +555,24 @@ not written to `server.properties`. A name no mod provides is logged, every perm
 refused, and mod commands that ask a permission node are refused, not run at an operator level. A
 handler that fails refuses the query; it never grants.
 
+A mod can take over a vanilla command on a dedicated server (`ban`, `kick`, `list`...): its
+command of that name, and none of vanilla's aliases of it, is the one players, the console and RCON
+run. Two mods that take over the same command stop the server at start, naming both, until a
+`command-override.<command>` line in `[properties]` (or `server.properties`) names the mod that gets
+it. A line naming a mod that doesn't take the command over keeps vanilla's, and so does a mod that
+takes a command over without registering a usable command of that name; both are logged as errors.
+
+```toml
+[properties]
+"command-override.ban" = "punishments"   # punishments' /ban, not another mod's
+"command-override.kick" = "punishments"
+```
+
+Such mods keep vanilla's ban lists: they write `banned-players.json` and `banned-ips.json` through
+the server (`ban_player`, `ban_ip`, `unban_player`, `unban_ip`), so `/banlist`, the login check and
+other tools read the same entries. An address is kept in one canonical spelling, and an end time is
+rounded up to a whole second, as the files keep it.
+
 ```toml
 # Horizon server settings (docs/server.md). The server writes them into server.properties before
 # every start: edit this file, not that one.
@@ -708,8 +726,8 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 
 - **Bind.** The panel listens on `127.0.0.1:8130` by default. `panel.bind` can name a tailnet address
   (100.64.0.0/10 or Tailscale's fd7a:115c:a1e0::/48) or another loopback address. Any other address, such as
-  0.0.0.0 or a public IP, is refused unless `panel.allow_public = true` is set, and even then the panel logs
-  a warning at every start.
+  0.0.0.0, a LAN address or a public IP, is refused with no override: the panel is plain HTTP, so a public
+  bind would expose sign-in in cleartext. `panel.allow_public` is kept only so older files still parse.
 - **Who may act.** The API token in `.horizon/api.json` (file mode 0600) is what the CLI and MCP use. Browsers
   get a one-time login link from `horizon-server panel`: a code good for 10 minutes, swapped for a session
   that the page keeps for its tab and sends in the `X-Horizon-Session` header (no cookie: a new tab needs a
@@ -717,8 +735,7 @@ runtime or new dependency. Server-sent events can replace the polling later if a
   ends on sign-out, after 12 hours unused (an open page polls every second, so this ends closed tabs and
   machines left asleep), 7 days after sign-in however much it is used, or when the supervisor stops.
 - **Protection.** The `Host` header must name the panel itself: its address, `localhost` on loopback, or a
-  tailnet name (a MagicDNS short name or `*.ts.net`); bound to every interface (`0.0.0.0` or `::`), any IP
-  address with the panel's port. That stops DNS rebinding. Changes (POST, PATCH, DELETE) need
+  tailnet name (a MagicDNS short name or `*.ts.net`). That stops DNS rebinding. Changes (POST, PATCH, DELETE) need
   the `X-Horizon: 1` header, which stops CSRF. After 10 failed logins in a minute, logins are refused for a
   while. The page is served with a strict Content-Security-Policy (nothing from elsewhere) and can't be
   framed.
@@ -807,7 +824,9 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 - **Auth.** Every call needs `Authorization: Bearer <token from .horizon/api.json>` (file mode 0600), and the
   `Host` header must name the address it listens on (as the panel's). `[api] bind` and `[api] token` fix the
   address and the token for a program that runs elsewhere (a moderation bot); `bind` takes loopback or a
-  tailnet address unless `allow_public = true`, which drops the Host check and warns at every start.
+  tailnet address only — the API is plain HTTP, so no setting (`api.allow_public` is legacy and ignored)
+  opens it to a LAN or the internet, where the bearer token would travel in cleartext. The `Host` check
+  always applies.
 - **MCP** (built, `mcp.rs`). `horizon-server mcp` is an MCP server on stdio, for Claude Code or any MCP client
   run as the same OS user. It reads the token itself, and its tools map one to one onto the API: `status`,
   `players`, `run_command`, `logs`, `events`, `kick`, `ban`, `pardon`, `ban_ip`, `pardon_ip`, `op`, `deop`,

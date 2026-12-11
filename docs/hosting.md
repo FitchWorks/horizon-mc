@@ -208,12 +208,12 @@ keep = 1                     # other releases kept by updates, besides the one i
 
 [panel]
 bind = "127.0.0.1:8130"      # this computer only, or a tailnet address (100.x); "" turns it off
-allow_public = false
+allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
 
 [api]
 bind = ""                    # the control API: a free port on 127.0.0.1, or a fixed one like 127.0.0.1:8131
 token = ""                   # 16 characters or more; "" a new random one at every start
-allow_public = false
+allow_public = false         # legacy, ignored (plain HTTP: bind stays loopback/tailnet)
 ```
 
 The defaults are vanilla 26.3's. Unknown keys and values vanilla would refuse are errors, so a typo stops the
@@ -375,21 +375,10 @@ on the running server, through its control API; `ban`, `pardon`, `ban-ip` and `p
 is running and edit the vanilla files directly while it is stopped. `players` reads the
 lists from the files when the server is stopped. Any console command works through
 `cmd`: `horizon-server cmd ban Griefer`, `horizon-server cmd say Restarting in 5 minutes`.
-#### Temporary bans
+#### Mutes and temporary bans
 
-`tempban PLAYER DURATION [REASON]` is a Horizon extra for dedicated servers (vanilla has only `ban`, which is
-permanent). Operators of level 3 (`/ban`'s level) run it in game as `/tempban`; the console takes the same words
-without the slash, and `horizon-server cmd tempban Griefer 12h griefing` runs it through the control API. The
-duration is a whole number and `s`, `m`, `h`, `d` or `w`: `30m`, `12h`, `7d`. It writes an entry with `expires` set
-to `banned-players.json`, the way vanilla writes a ban and the chat filter's automatic temporary ban does, so it
-survives a restart, `banlist` shows it, `pardon` lifts it and the entry goes away once it has ended. A player who
-is online is kicked with the reason and the time the ban ends, and the same message is what they read when they
-try to join. A player who is already banned (and whose ban has not ended) is left as they are: `pardon` first to
-change a ban. The player may be offline if the server has seen them. The console logs it as
-`[tempban] <operator> banned <player> for <duration>`, and the event stream (`GET /api/v1/events`) gets a `ban`
-event with `reason`, `by` and `until`. `tempbanlist` lists the bans that end by themselves, soonest first, with
-who banned, the time left, the end and the reason. Both are in operators' command tree (level 3 and above), so
-their clients complete them, as they do the [mute commands](chat-filter.md#muting-by-hand).
+Vanilla's `ban` is permanent and vanilla has no mutes; Horizon adds neither. Install the `punishments` server
+mod for them, and `chat_guard` to refuse slurs and spam ([mutes and temporary bans](mutes.md)).
 
 To generate the world around spawn ahead of the players, Horizon has its own `pregen` command, off until
 `server.toml` has `horizon-pregen = true` under `[properties]`: `horizon-server cmd pregen start 2500`
@@ -550,11 +539,14 @@ only. To reach it from your other devices:
 - put your tailnet address in `[panel] bind` (for example `bind = "100.101.102.103:8130"`), or
 - forward the port over SSH: `ssh -L 8130:127.0.0.1:8130 your-server`, then open the link on your computer.
 
-Any other address, such as `0.0.0.0` or a public IP, is refused unless you set `allow_public = true`, and
-even then the panel warns at every start. With `bind = "0.0.0.0:8130"` it answers on every address of this
-computer, so a LAN whose router hands out a new IP keeps working: open `http://<its LAN IP>:8130`, and the
-login link names that IP. It has no passwords to leak: whoever can read the server folder can
-make a login link, and no one else can. Never put it on the open internet.
+Any other address, such as `0.0.0.0`, a LAN address or a public IP, is refused, and no setting opens it:
+`allow_public` is kept only so older files still parse. The panel is plain HTTP, so a public bind would
+carry sign-in over a public interface in cleartext. To reach it from elsewhere, use your tailnet or SSH
+forwarding (above), or put a TLS reverse proxy in front of a loopback or tailnet bind. Such a proxy must
+send the backend its `Host` as the listener's address and port (`127.0.0.1:8130` here): the panel refuses
+any other `Host` (`403 wrong Host`), so keep hostname validation at the proxy and rewrite the forwarded
+`Host` to the upstream's. It has no passwords to leak: whoever can read the server folder can make a
+login link, and no one else can. Never put it on the open internet.
 
 ### A bot or a tool of your own
 
@@ -569,8 +561,12 @@ bind = "127.0.0.1:8131"      # or your tailnet address, 100.x.y.z:8131
 token = "b0t-0nly-2f9c41a7d8e35b60"   # 16 characters or more, no spaces
 ```
 
-The same rules as the panel's hold: a tailnet or loopback address, unless `allow_public = true` (the token is then
-all that guards the server, and it warns at every start). The API can't change `[engine]`, `[panel]`, `[api]` or
+The same rules as the panel's hold: only a tailnet or loopback address — the token travels over plain
+HTTP, so no setting (`allow_public` is legacy and ignored) opens the API to a LAN or the internet; use
+Tailscale, SSH forwarding, or a TLS reverse proxy in front of a loopback/tailnet bind. A proxy there
+must likewise forward the backend `Host` as the listener's address and port (`127.0.0.1:8131` here), or
+the API answers `403 wrong Host` even with a valid token; validate the public hostname at the proxy
+and rewrite `Host` to the upstream's. The API can't change `[engine]`, `[panel]`, `[api]` or
 `[discord]`, nor turn on RCON or another remote console.
 
 ### Chat in a Discord channel
@@ -587,7 +583,7 @@ enabled = true                                     # false pauses it and keeps t
 
 The lines of each 2 seconds are drawn as one picture of the in-game chat (transparent, shadowed letters, colours
 included), and a channel gets at most one post every 2 seconds (more when Discord asks for it: a burst beyond 20
-lines is counted, not drawn). Only `chat` is forwarded, never a message the server's chat filter held back. Posts
+lines is counted, not drawn). Only `chat` is forwarded, never a message a mute or a server mod held back. Posts
 never ping: they allow no mention, and an `@everyone` typed in game reaches Discord defused. Every post comes
 from the webhook's own name and avatar (set them in Discord), never a player's; players' addresses are never sent,
 and a player is always named by their account's name (a nickname only next to it). The server only makes outgoing HTTPS calls to Discord;
