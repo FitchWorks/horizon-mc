@@ -1,6 +1,5 @@
 # Clean-room 3D RUST EDITION geometry (MIT/LGPL-3.0 original)
 # World units = baseline px relative to VP_X=262, baseline y=42, Z=0 front.
-mtllib rust_edition.mtl
 v -258.0000 37.0500 0.0000
 v -225.5000 37.0500 0.0000
 v -225.5000 45.6000 0.0000

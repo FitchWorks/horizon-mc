@@ -994,8 +994,7 @@ impl Title {
             reopen_data_packs: false,
         }
     }
-    /// Clear the live 3D banner's upload record so the next title draw re-uploads it
-    /// after a renderer or device rebuild clears runtime atlas slots.
+    /// Gate idle 3D cursor parallax on the off-by-default `titleBannerParallax` Extra.
     pub fn set_title_banner_parallax(&self, enabled: bool) {
         self.title_banner_parallax.set(enabled);
     }
