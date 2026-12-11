@@ -2804,7 +2804,7 @@ fn render_visible_with_packs(
                     None => continue,
                 }
             } else {
-                match resolve_layer(&cem, m, &layer.model) {
+                match resolve_layer(cem, m, &layer.model) {
                     Some(found) => found,
                     None => continue,
                 }
@@ -2945,7 +2945,7 @@ fn render_visible_with_packs(
     }
     // EnergySwirlLayer: the armour model, additive, scrolling over the sprite.
     if let Some((model, texture, x_offset)) = energy_swirl(m, s.age)
-        && let Some((custom, part)) = resolve_layer(&cem, m, model)
+        && let Some((custom, part)) = resolve_layer(cem, m, model)
         && let Some((_, [u0, v0, u1, v1])) = {
             let texture = cem_texture(custom, texture, atlas);
             sprite(texture).or_else(|| Some((texture, atlas(texture)?)))
@@ -5076,7 +5076,8 @@ mod emissive_tests {
                     "boxes": [
                         {"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]},
                         {"coordinates": [2, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}
-                    ]
+                    ],
+                    "animations": [{"this.tx": "16"}]
                 }]
             }"#,
         )
@@ -5139,11 +5140,11 @@ mod emissive_tests {
             .filter(|v| v.layer == crate::gfx::ENERGY_SWIRL_OVERLAY)
             .collect();
         assert_eq!(swirl.len(), 48);
-        assert!(
-            swirl
-                .iter()
-                .all(|v| v.light == crate::breaking::stage_light([0.5, 0.5]))
-        );
+        assert!(swirl.iter().all(|v| {
+            v.light == crate::breaking::stage_light([0.5, 0.5])
+                && v.color == crate::breaking::stage_light([0.5, 0.5])
+                && v.pos[0].abs() > 0.5
+        }));
     }
 }
 
