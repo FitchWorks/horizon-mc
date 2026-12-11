@@ -470,7 +470,7 @@ comes out of the headless-engine work.
 **One-command install** (`packaging/server/`):
 
 - Linux and macOS:
-  `curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh`
+  `curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh`
   The script picks the release archive for the OS and architecture (on Linux x86_64 the server archive,
   on macOS arm64 the game's) from Horizon's signed releases list on `dl.playhorizon.dev`, checks the list's
   signature with OpenSSL 3, and checks the download against the SHA-256 the list pins (docs/security.md). It never asks for sudo. Options: `--version vX.Y.Z`, `--dir` (default
@@ -482,7 +482,7 @@ comes out of the headless-engine work.
   any that are missing, `init` warns, and `run` stops at once with what to install, rather than restarting
   a game that can't load.
 - Windows:
-  `irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex`
+  `irm https://dl.playhorizon.dev/install/install.ps1 | iex`
   The script does the same into `%LOCALAPPDATA%\Horizon` (`-Version`, `-Dir`), with junctions instead of
   links (no admin rights), and adds `bin` to the user's PATH. It finds OpenSSL 3 on the PATH or in Git for
   Windows to check the signature.
@@ -548,6 +548,12 @@ deadline; restore a private writable `.horizon-cache/wasm` and working executabl
 Removing the key restores the available-thread default; see the
 [wasm compilation settings](modding/src/how-to/wasm-mods.md#compilation-time-setting)
 for the exact formula and platform limitations.
+
+`permission-handler` (in `[properties]`, or `server.properties`) names the permission handler a mod
+provides for permission nodes. Empty, the default, keeps the operator-level answers, and the key is
+not written to `server.properties`. A name no mod provides is logged, every permission query is
+refused, and mod commands that ask a permission node are refused, not run at an operator level. A
+handler that fails refuses the query; it never grants.
 
 ```toml
 # Horizon server settings (docs/server.md). The server writes them into server.properties before
