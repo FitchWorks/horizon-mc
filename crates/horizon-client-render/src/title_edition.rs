@@ -5,9 +5,9 @@
 //! time it is replaced with a 3D render of Horizon's clean-room glyph geometry
 //! (`rust_edition.obj`), shaded in the palette sampled from the player's own
 //! texture and framed with a uniform 4-texel screen-space outline and inner
-//! bridge seals matching vanilla's look at rest. When the `titleBannerParallax`
+//! bridge seals matching vanilla's look at rest. When the `titleBannerMode`
 //! Extra is enabled, leaving the main title screen idle past a minute wakes
-//! subtle cursor-following 3D parallax. A resource pack's own `edition.png`
+//! subtle 3D tilt and/or rust oxidation. A resource pack's own `edition.png`
 //! stays untouched.
 
 use glam::DVec3;
@@ -103,6 +103,7 @@ const RUST_SEED: u64 = 101;
 /// `73x16` glyph grid. `"EDITION"` stays unoxidized vanilla stone.
 pub struct RustTexture {
     seed: u64,
+    palette: Palette,
     iron_col: [Rgba; TEX_CELLS],
     rust_col: [Rgba; TEX_CELLS],
     rust_lvl: [u8; TEX_CELLS],
@@ -344,6 +345,7 @@ impl RustTexture {
 
         Self {
             seed,
+            palette,
             iron_col,
             rust_col,
             rust_lvl,
@@ -483,7 +485,7 @@ pub struct Scratch {
     outline: Vec<u8>,
     col_dist: Vec<u8>,
     stack: Vec<u32>,
-    rust_lut_key: Option<(Palette, u64, u32)>,
+    rust_lut_key: Option<(Palette, Palette, u64, u32)>,
     rust_lut: Vec<Rgba>,
 }
 
@@ -596,10 +598,10 @@ impl Scratch {
         }
     }
 
-    // Bake the 5 x 1,168 shade LUT once per (palette, seed, rust) step instead of
-    // evaluating smoothstep/lerp on every covered subpixel.
+    // Bake the 5 x 1,168 shade LUT once per (palette, tex_palette, seed, rust) step instead
+    // of evaluating smoothstep/lerp on every covered subpixel.
     fn ensure_rust_lut(&mut self, palette: Palette, tex: &RustTexture, rust: f32) {
-        let key = (palette, tex.seed, rust.to_bits());
+        let key = (palette, tex.palette, tex.seed, rust.to_bits());
         let total = Mtl::ALL.len() * TEX_CELLS;
         if self.rust_lut_key != Some(key) || self.rust_lut.len() != total {
             self.rust_lut.resize(total, [0, 0, 0, 0]);
@@ -1538,5 +1540,33 @@ mod tests {
         let mut edited = pixels.clone();
         edited[3] ^= 1;
         assert!(rust_edition(w, h, &edited).is_none());
+    }
+
+    #[test]
+    fn rust_lut_cache_tracks_texture_generation_palette() {
+        let out_pal = Palette::sample(&[]);
+        let dark_pal = Palette {
+            highlight: [60, 60, 60, 255],
+            face: [40, 40, 40, 255],
+            rim: [25, 25, 25, 255],
+            extrusion: [15, 15, 15, 255],
+            edge: [10, 10, 10, 255],
+            outline: [0, 0, 0, 255],
+        };
+        let dark_tex = RustTexture::generate(dark_pal, RUST_SEED);
+        let light_tex = RustTexture::generate(out_pal, RUST_SEED);
+        let mut scratch = Scratch::default();
+        let _ = render_live_pose_oxidized(out_pal, 0.0, 0.0, 0.25, Some(&dark_tex), &mut scratch);
+        let reused =
+            render_live_pose_oxidized(out_pal, 0.0, 0.0, 0.25, Some(&light_tex), &mut scratch);
+        let fresh = render_live_pose_oxidized(
+            out_pal,
+            0.0,
+            0.0,
+            0.25,
+            Some(&light_tex),
+            &mut Scratch::default(),
+        );
+        assert_eq!(reused, fresh);
     }
 }
