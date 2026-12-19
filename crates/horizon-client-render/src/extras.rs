@@ -983,7 +983,7 @@ impl Item {
             Item::WheelCyclesSettings => e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser,
             Item::Pvp(o) => return o.switch(&e.pvp),
-            Item::ShaderPackKey => return None,
+            Item::ShaderPackKey | Item::TitleBannerMode => return None,
         })
     }
     /// The value of the other items, as their button shows it.
