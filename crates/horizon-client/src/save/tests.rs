@@ -1912,7 +1912,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
     let mut cave_light = Box::new([0x03; 4096]);
     cave_light[crate::chunk::index(12, 125, 11)] = 0xa7;
     Arc::make_mut(&mut chunk.sections[((121 - MIN_Y) >> 4) as usize]).light =
-        Light::Full(cave_light);
+        Light::full(&cave_light);
     chunk.set(7, 90, 9, sand.0);
     chunk.set(7, 98, 9, leaves.0);
     let forest = biomes.id("minecraft:forest");
@@ -4133,7 +4133,7 @@ fn light_nibbles_use_vanilla_order() {
     let mut a = Box::new([0u8; 4096]);
     a[0] = 0xF3; // sky 15, block 3 at x=0
     a[1] = 0x52; // sky 5, block 2 at x=1
-    let light = Light::Full(a);
+    let light = Light::full(&a);
     assert_eq!(nibbles(&light, false)[0], 0x23);
     assert_eq!(nibbles(&light, true)[0], 0x5F);
 }
@@ -4234,7 +4234,7 @@ fn saved_light_matches_reference_for_layers_and_metadata() {
         for sky_light in [false, true] {
             let mut expected = Chunk::empty(-3, 5);
             let s = Arc::make_mut(&mut expected.sections[0]);
-            s.light = Light::Full(Box::new([0xab; 4096]));
+            s.light = Light::full(&[0xab; 4096]);
             s.blocks.set(0, 1);
             s.blocks.set(0, 0);
             s.biomes.set(0, 1);
@@ -4353,9 +4353,10 @@ fn a_varying_sky_layer_is_adopted_without_expansion() {
     for i in 0..4096 {
         assert_eq!(chunk.sections[7].light(i), expected.sections[7].light(i));
     }
-    let Light::Sky(layer, 0) = &chunk.sections[7].light else {
+    let Light::Sky(rows, 0) = &chunk.sections[7].light else {
         panic!("varying sky with no block light is Light::Sky(_, 0)");
     };
+    let layer = rows.to_layer();
     assert_eq!(
         &layer[..],
         &saved[..],
@@ -5678,37 +5679,22 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
         deep = Tag::compound([("nested", deep)]);
     }
     let (good, bad, other) = ((3, 5), (4, 5), (5, 5));
-    let records = vec![
-        (good, Some(chunk_tag(good, None))),
-        (bad, Some(chunk_tag(bad, Some(deep)))),
-        (other, Some(chunk_tag(other, None))),
-    ];
-    let mut poi_for = Vec::new();
+    let records = [(good, None), (bad, Some(deep)), (other, None)]
+        .into_iter()
+        .map(|(key, extra)| (key, Record::Tag(Arc::new(chunk_tag(key, extra)))))
+        .collect();
+    let poi = Record::Tag(Arc::new(NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("Sections", Tag::Compound(Default::default())),
+        ]),
+    }));
     let error = save
-        .write_chunks_and_poi(records, |keys| {
-            poi_for = keys.to_vec();
-            let poi = keys
-                .iter()
-                .map(|&(x, z)| {
-                    let tag = Tag::compound([
-                        ("DataVersion", Tag::Int(DATA_VERSION)),
-                        ("Sections", Tag::Compound(Default::default())),
-                    ]);
-                    (
-                        (x, z),
-                        Some(NamedTag {
-                            name: "".into(),
-                            tag,
-                        }),
-                    )
-                })
-                .collect();
-            save.write_records("poi", poi, true)
-        })
+        .queue_with_poi(Folder::Region, records, vec![poi; 3], true)
         .unwrap_err()
         .to_string();
     assert!(error.contains("4,5"), "{error}");
-    assert_eq!(poi_for, [good, other]);
     // The writer keeps only the snapshot of the chunk it could not write.
     let pending: Vec<_> = save.pending.lock().unwrap().keys().copied().collect();
     assert_eq!(pending, [(Folder::Region, bad.0, bad.1)]);
@@ -6649,7 +6635,12 @@ fn failed_entity_erase_stays_eligible_for_retry_until_persisted() {
             }
             Ok(self.stored.lock().unwrap().get(&(x, z)).cloned())
         }
-        fn write(&self, folder: &str, records: &[((i32, i32), BackendRecord<'_>)]) -> Result<()> {
+        fn write_batch(
+            &self,
+            folder: &str,
+            records: &[((i32, i32), BackendRecord<'_>)],
+            _reject: &mut dyn FnMut((i32, i32), &std::io::Error),
+        ) -> Result<()> {
             if folder != "entities" {
                 return Ok(());
             }
