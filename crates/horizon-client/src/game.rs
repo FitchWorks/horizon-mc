@@ -9800,25 +9800,21 @@ impl Game<'_> {
                 .is_some_and(|r| r.shader_pack_loading())
         {
             // Building `pack_inputs` above can kick off a shader-pack compile mid-frame.
-            // Start the shared reload overlay immediately so no unshaded frame flashes,
-            // and let the top-of-frame path drive it on subsequent frames.
+            // Show the covered opaque fallback immediately so no unshaded frame flashes,
+            // and arm the shared overlay for subsequent frames.
             self.shader_overlay_frame = true;
             let spec = self.reload_transition_spec().for_shader_compile();
-            let frame = self
-                .shader_reload_overlay
-                .get_or_insert_with(|| {
-                    horizon_client::level_loading::ReloadOverlay::with_spec(spec)
-                })
-                .frame(Instant::now(), 0.0, self.frame_ticks);
-            let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
-            let (style, logo) = Self::native_loading_overlay_brand(
-                self.settings.file.bool("darkMojangStudiosBackground"),
-                gui.width,
-                gui.height,
-                mod_api::LoadingOverlayPhase::Startup,
-                frame.progress,
+            self.shader_reload_overlay = Some(
+                horizon_client::level_loading::ReloadOverlay::with_spec(spec),
             );
-            frame.draw(&mut hud, &self.gui.atlas, &style, &logo);
+            Self::draw_native_loading_overlay(
+                &mut hud,
+                &self.gui.atlas,
+                "",
+                0.0,
+                self.settings.file.bool("darkMojangStudiosBackground"),
+                mod_api::LoadingOverlayPhase::Startup,
+            );
             pr.lap("pr_loading");
             drop(prepare);
             return self.renderer.as_mut().unwrap().render(&loading_frame(&hud));

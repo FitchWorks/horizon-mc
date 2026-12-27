@@ -1014,10 +1014,18 @@ impl PackReload {
     }
     /// Take the result once both the worker and the visible overlay are ready.
     fn finished(&mut self, frame_time: Option<Instant>) -> Option<(ReloadKind, StageResult)> {
-        if frame_time.is_some_and(|now| !self.overlay.ready_to_finish(now))
-            || !self.handle.as_ref()?.is_finished()
-        {
+        if !self.handle.as_ref()?.is_finished() {
             return None;
+        }
+        if let Some(now) = frame_time {
+            let ready = if self.progress.fraction() >= 1.0 {
+                self.overlay.ready_to_finish(now)
+            } else {
+                self.overlay.ready_to_finish_partial(now)
+            };
+            if !ready {
+                return None;
+            }
         }
         let staged = self
             .handle

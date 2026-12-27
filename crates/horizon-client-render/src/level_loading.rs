@@ -814,7 +814,6 @@ pub struct ReloadOverlay {
     finished: Option<Instant>,
     progress: f32,
     progress_floor: f32,
-    last_actual: f32,
 }
 
 impl Default for ReloadOverlay {
@@ -842,7 +841,6 @@ impl ReloadOverlay {
             finished: None,
             progress: 0.0,
             progress_floor: 0.0,
-            last_actual: 0.0,
         }
     }
 
@@ -853,7 +851,6 @@ impl ReloadOverlay {
         self.finished = None;
         self.full_at = None;
         self.progress_floor = self.progress.clamp(0.0, 0.95);
-        self.last_actual = 0.0;
     }
 
     pub fn is_finished(&self) -> bool {
@@ -862,22 +859,28 @@ impl ReloadOverlay {
 
     /// `LoadingOverlay.isReadyToFadeOut`: measured from the first draw, not worker launch.
     pub fn ready_to_finish(&self, now: Instant) -> bool {
+        if !self.ready_to_finish_partial(now) {
+            return false;
+        }
+        let timing = self.spec.timing;
+        if timing.wait_for_full_bar {
+            return self.full_at.is_some_and(|full| {
+                now.duration_since(full) >= Duration::from_millis(u64::from(timing.full_hold_ms))
+            });
+        }
+        true
+    }
+
+    /// Readiness check that ignores `wait_for_full_bar`, used when a worker fails early
+    /// so recovery never stalls waiting for 100% progress.
+    pub fn ready_to_finish_partial(&self, now: Instant) -> bool {
         if self.finished.is_some() {
             return false;
         }
         let Some(start) = self.started else {
             return false;
         };
-        let timing = self.spec.timing;
-        if now.duration_since(start) < Duration::from_millis(u64::from(timing.min_total_ms)) {
-            return false;
-        }
-        if timing.wait_for_full_bar && self.last_actual >= 1.0 {
-            return self.full_at.is_some_and(|full| {
-                now.duration_since(full) >= Duration::from_millis(u64::from(timing.full_hold_ms))
-            });
-        }
-        true
+        now.duration_since(start) >= Duration::from_millis(u64::from(self.spec.timing.min_total_ms))
     }
 
     /// `LoadingOverlay.tick`: the completion callback runs before the exit sequence starts.
@@ -904,7 +907,6 @@ impl ReloadOverlay {
             1.0 - horizon_core::jmath::pow(f64::from(0.85_f32), f64::from(delta_ticks)) as f32;
         let mapped_actual = lerp(self.progress_floor, 1.0, actual.clamp(0.0, 1.0));
         self.progress = (self.progress + ease * (mapped_actual - self.progress)).clamp(0.0, 1.0);
-        self.last_actual = actual;
         if self.spec.timing.wait_for_full_bar && actual >= 1.0 && self.progress >= 0.988 {
             self.progress = 1.0;
             self.full_at.get_or_insert(now);
@@ -1895,8 +1897,14 @@ mod tracker_tests {
         let f0 = overlay.frame(start, 0.0, 0.0);
         assert!(!f0.is_opaque(&style), "fades in after frame 1");
 
+        // Past min_total_ms with actual < 1.0 (e.g. worker finished between frames),
+        // ready_to_finish must still wait for full bar, while ready_to_finish_partial allows recovery.
+        overlay.frame(start + Duration::from_millis(700), 2.0 / 3.0, 1.0);
+        assert!(!overlay.ready_to_finish(start + Duration::from_millis(700)));
+        assert!(overlay.ready_to_finish_partial(start + Duration::from_millis(700)));
+
         // Backdrop finishes fading in by 350 ms; bar must reach 100% + 120 ms hold before exit.
-        let mut t = start;
+        let mut t = start + Duration::from_millis(700);
         let mut full_at = None;
         for _ in 0..40 {
             t += Duration::from_millis(50);
