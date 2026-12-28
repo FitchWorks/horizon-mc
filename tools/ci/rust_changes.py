@@ -50,6 +50,7 @@ EMBEDDED = {
         "crates/horizon-client/src/game/interface/advancements/mod.rs",
     ),
     "docs/play-with-friends.md": ("crates/horizon-relay/src/lib.rs",),
+    "docs/reload-transitions.md": ("crates/horizon-pack-formats/src/pack_formats/reload_transitions.rs",),
 }
 
 

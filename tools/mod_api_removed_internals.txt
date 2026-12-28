@@ -1051,3 +1051,9 @@ horizon_client::game::pad::hardware::steam_sdl::replay  kind=fn  cfg=feature = "
 horizon_client::game::pad::hardware::steam_sdl::state_any  kind=fn  cfg=feature = "controllers"  #30221
 horizon_client::game::pad::hardware::steam_sdl::state_for  kind=fn  cfg=feature = "controllers"  #30221
 horizon_client::game::pad::hardware::steam_sdl::with_sdl  kind=fn  cfg=all(feature = "controllers", target_os = "macos")  #30221
+# Reload transition specs moved to `reload_transition` (declarative `TransitionScene`); unused `resource_pack_infos` removed.
+horizon_client::game::packs::Game<'_>::resource_pack_infos  kind=method  #30560
+horizon_client_render::level_loading::BackdropSpec  kind=enum  #30560
+horizon_client_render::level_loading::Easing  kind=enum  #30560
+horizon_client_render::level_loading::MarkSpec  kind=enum  #30560
+horizon_client_render::level_loading::TransitionSpec  kind=struct  #30560

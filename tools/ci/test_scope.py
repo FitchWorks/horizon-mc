@@ -99,6 +99,7 @@ READERS = {
         "crates/horizon-mod-wasm/tests/fixture/src", "crates/horizon-mod-wasm/tests/support",
     ],
     "horizon-official": ["packaging/windows/exe.rs"],
+    "horizon-pack-formats": ["docs/reload-transitions.md"],
     "horizon-perf": ["crates/horizon-perf-format/tests/fixtures", "tests/fixtures/pacing_slow_frames.hzperf"],
     "horizon-port-pack": ["docs/modpacks/atm10-mods.csv"],
     "horizon-prepare": [

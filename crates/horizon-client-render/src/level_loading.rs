@@ -635,7 +635,6 @@ impl ReloadOverlay {
     pub fn continue_with_spec(&mut self, spec: TransitionSpec) {
         self.spec = spec.validated();
         self.enter_completed = true;
-        self.hold_started.get_or_insert_with(Instant::now);
         self.finished = None;
         self.full_at = None;
         self.progress_floor = self.progress.clamp(0.0, 0.95);
@@ -714,8 +713,15 @@ impl ReloadOverlay {
                         elapsed_ms: elapsed_total_ms,
                     }
                 } else {
+                    let was_entering = !self.enter_completed;
                     self.enter_completed = true;
-                    self.hold_started.get_or_insert(now);
+                    self.hold_started.get_or_insert_with(|| {
+                        if was_entering {
+                            (start + Duration::from_millis(u64::from(timing.enter_ms))).min(now)
+                        } else {
+                            now
+                        }
+                    });
                     OverlayPhase::Hold
                 }
             }
@@ -2026,5 +2032,58 @@ mod tracker_tests {
         let mut b1 = HudBatch::scratch([64, 64]);
         f1.draw(&mut b1, &atlas, &style, &[]);
         assert!(!b1.vertices.is_empty());
+    }
+
+    #[test]
+    fn hold_clock_starts_at_enter_boundary_when_first_hold_frame_is_late() {
+        use crate::reload_transition::Dim;
+        use crate::reload_transition::{
+            Anchor, ColorSource, Layer, LayerKind, PhaseTracks, Pivot, Track,
+        };
+        let scene = std::sync::Arc::new(TransitionScene {
+            layers: vec![Layer {
+                kind: LayerKind::Rect {
+                    color: Some(ColorSource::Background),
+                    border: None,
+                },
+                anchor: Anchor::TopLeft,
+                pivot: Pivot::TopLeft,
+                w: Dim::px(10.0),
+                h: Dim::px(10.0),
+                hold: Some(PhaseTracks {
+                    alpha: Some(Track::two(0.0, 1.0, 0.0, 100.0, Easing::Linear)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            bar: BarMode::Hidden,
+            opaque_during_hold: false,
+            block_input: false,
+            vanilla_alpha_rounding: false,
+        });
+        let spec = TransitionSpec {
+            timing: TimingSpec {
+                enter_ms: 350,
+                min_total_ms: 500,
+                wait_for_full_bar: false,
+                full_hold_ms: 0,
+                bar_clear_ms: 0,
+                exit_ms: 0,
+            },
+            scene,
+        };
+        let atlas = HudAtlas::boot();
+        let style = stock_style();
+        let mut overlay = ReloadOverlay::with_spec(spec);
+        let start = Instant::now();
+        let f_enter = overlay.frame(start, 0.0, 0.0);
+        assert!(matches!(f_enter.phase, OverlayPhase::Enter { .. }));
+        let f_hold = overlay.frame(start + Duration::from_millis(450), 0.0, 1.0);
+        assert_eq!(f_hold.phase, OverlayPhase::Hold);
+        assert_eq!(f_hold.hold_elapsed_ms, 100.0);
+        let mut batch = HudBatch::scratch([64, 64]);
+        f_hold.draw(&mut batch, &atlas, &style, &[]);
+        assert!(!batch.vertices.is_empty());
+        assert_eq!((batch.vertices[0].color >> 24) as u8, 255);
     }
 }
