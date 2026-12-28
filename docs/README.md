@@ -31,6 +31,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 - [Play with Friends](play-with-friends.md): invite codes, encrypted tunnels and the relay for sharing a local world without port forwarding.
 - [Narrator](narrator.md): vanilla's text-to-speech (Ctrl+B): the voices per platform, how screens record what they narrate, `horizon-ctl narration`, and where it still differs from vanilla.
 - [Resource packs](resource-packs.md): everything a 26.4.1 resource pack can change, whether Horizon honours it, and the proof.
+- [Reload transitions](reload-transitions.md): custom animated and bar-only reload screens defined in resource packs (`assets/horizon/transitions.json`).
 - [Realms availability](realms-availability.md): vanilla's check that this client may use Realms, the five results, how a screen reads it (one `Pending`, kept), its caching, and how to test a consumer.
 - [Translations](translations.md): language coverage across ~85 languages and human review of machine-written strings.
 

@@ -958,6 +958,8 @@ pub struct PackResources {
     polytone_post: Option<Arc<horizon_client::polytone_post::PolytonePost>>,
     /// The packs' Polytone custom colours (`polytone/colors.json`).
     polytone_colors: Arc<horizon_client::pack_palette::PackColors>,
+    /// The packs' reload-screen transition pool (`assets/horizon/transitions.json`), if any.
+    transitions: Option<Arc<horizon_client::reload_transition::TransitionPool>>,
     /// Whether any active local or server resource pack overrides or filters leaf assets.
     pub(crate) packs_override_leaves: bool,
 }
@@ -1562,10 +1564,18 @@ struct Game<'a> {
     /// Shared reload overlay used for standalone shader-pack compiles (`K` toggle or
     /// world entry finishing before shader pipelines build).
     shader_reload_overlay: Option<horizon_client::level_loading::ReloadOverlay>,
+    /// Active Wave 2 startup catch-up overlay handed off from `Loading::finish` so
+    /// its bar-clear and exit phases reveal the incoming world screen cleanly.
+    pub(super) startup_reload_overlay:
+        Option<(horizon_client::level_loading::ReloadOverlay, &'static str)>,
     /// `K` toggled `settings.horizon.shader_pack`; defer `tick_shader_pack_loading()`
     /// until `shader_reload_overlay` hides the world so shaders/meshes don't blip out
     /// during `Enter`.
     shader_toggle_pending: bool,
+    /// Last transition index chosen from `pack.transitions` (for `random_no_repeat`).
+    last_reload_transition: Option<usize>,
+    /// Monotonic counter mixed into the transition selection seed.
+    reload_transition_seq: u64,
     fps: f32,
     fps_frames: u64,
     fps_at: Instant,
@@ -9135,6 +9145,7 @@ impl Game<'_> {
         let reload_checkpoint = self.pack_reload.as_ref().map(packs::PackReload::checkpoint);
         let reload_frame = if let Some((line, progress, stage)) = reload_checkpoint {
             self.shader_reload_overlay = None;
+            self.startup_reload_overlay = None;
             self.shader_toggle_pending = false;
             let mut canceled = false;
             let mut draw = None;
@@ -9168,7 +9179,36 @@ impl Game<'_> {
                     mod_api::LoadingOverlayPhase::Reload,
                     frame.progress,
                 );
-                (frame, style, logo)
+                (frame, style, logo, "")
+            })
+        } else if self.startup_reload_overlay.is_some() {
+            let now = Instant::now();
+            let mut active = None;
+            if let Some((overlay, line)) = &mut self.startup_reload_overlay {
+                if self.pending_entry.is_none()
+                    && self.rest_loader.is_none()
+                    && !overlay.is_finished()
+                    && overlay.ready_to_finish(now)
+                {
+                    overlay.finish(now);
+                }
+                if overlay.complete(now) {
+                    self.startup_reload_overlay = None;
+                } else {
+                    let frame = overlay.frame(now, 1.0, self.frame_ticks);
+                    active = Some((frame, *line));
+                }
+            }
+            active.map(|(frame, line)| {
+                let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+                let (style, logo) = Self::native_loading_overlay_brand(
+                    self.settings.file.bool("darkMojangStudiosBackground"),
+                    gui.width,
+                    gui.height,
+                    mod_api::LoadingOverlayPhase::Startup,
+                    frame.progress,
+                );
+                (frame, style, logo, line)
             })
         } else if self.title.is_some() || self.screen != Screen::Playing || self.player.is_none() {
             // The title and disconnect screens never run the shader build, so drop any
@@ -9188,7 +9228,9 @@ impl Game<'_> {
                     .as_ref()
                     .is_none_or(|o| o.is_finished())
             {
-                let spec = self.reload_transition_spec().for_shader_compile();
+                let spec = self.reload_transition_spec(
+                    horizon_client::level_loading::TransitionContext::Shader,
+                );
                 self.shader_reload_overlay = Some(
                     horizon_client::level_loading::ReloadOverlay::with_spec(spec),
                 );
@@ -9217,12 +9259,14 @@ impl Game<'_> {
                     mod_api::LoadingOverlayPhase::Startup,
                     frame.progress,
                 );
-                (frame, style, logo)
+                (frame, style, logo, "")
             })
         };
         if self.shader_toggle_pending
-            && let Some((frame, style, _)) = &reload_frame
+            && let Some((frame, style, _, _)) = &reload_frame
             && (frame.is_opaque(style)
+                || !frame.blocks_input()
+                || !frame.opaque_during_hold()
                 || !matches!(
                     frame.phase,
                     horizon_client::level_loading::OverlayPhase::Enter { .. }
@@ -9233,11 +9277,11 @@ impl Game<'_> {
                 self.tick_shader_pack_loading();
             }
         }
-        if let Some((frame, style, logo)) = &reload_frame
+        if let Some((frame, style, logo, line)) = &reload_frame
             && frame.is_opaque(style)
         {
             let mut hud = HudBatch::new(size, self.settings.gui_scale_inputs());
-            frame.draw(&mut hud, &self.gui.atlas, style, logo);
+            frame.draw_with_line(&mut hud, &self.gui.atlas, style, logo, line);
             pr.lap("pr_loading");
             drop(prepare);
             let result = consume(self.renderer.as_mut().unwrap(), &loading_frame(&hud));
@@ -9838,7 +9882,8 @@ impl Game<'_> {
             // Show the covered opaque fallback immediately so no unshaded frame flashes,
             // and arm the shared overlay for subsequent frames.
             self.shader_overlay_frame = true;
-            let spec = self.reload_transition_spec().for_shader_compile();
+            let spec = self
+                .reload_transition_spec(horizon_client::level_loading::TransitionContext::Shader);
             self.shader_reload_overlay = Some(
                 horizon_client::level_loading::ReloadOverlay::with_spec(spec),
             );
@@ -10270,6 +10315,7 @@ impl Game<'_> {
             horizon_client::level_loading::ReloadFrame,
             mod_api::LoadingOverlayStyle,
             LoadingOverlayLogo,
+            &'static str,
         )>,
     ) -> HudBatch {
         let mut hud = std::mem::replace(&mut self.hud_batch, HudBatch::scratch([1, 1]));
@@ -10293,8 +10339,8 @@ impl Game<'_> {
             hud.append(&mut draw);
         }
         self.resolve_inline_profiles(&hud.inline_profiles);
-        if let Some((frame, style, logo)) = reload {
-            frame.draw(&mut hud, &self.gui.atlas, &style, &logo);
+        if let Some((frame, style, logo, line)) = reload {
+            frame.draw_with_line(&mut hud, &self.gui.atlas, &style, &logo, line);
         }
         self.hud_built(&hud, size, !transient_overlay);
         hud
@@ -12493,7 +12539,10 @@ impl<'a> Game<'a> {
             world_frames: 0,
             shader_overlay_frame: false,
             shader_reload_overlay: None,
+            startup_reload_overlay: None,
             shader_toggle_pending: false,
+            last_reload_transition: None,
+            reload_transition_seq: 0,
             fps: 0.0,
             fps_frames: 0,
             fps_at: now,

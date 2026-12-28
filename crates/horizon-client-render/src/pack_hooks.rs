@@ -81,6 +81,14 @@ pub trait PackFormats: Send + Sync {
     fn creative_tab_modifiers(&self, _root: &Path) -> Vec<Box<dyn TabModifier>> {
         Vec::new()
     }
+
+    /// The pack's reload-screen transition pool (`assets/horizon/transitions.json`), if any.
+    fn reload_transitions(
+        &self,
+        _root: &ResourceSource,
+    ) -> Option<Arc<crate::reload_transition::TransitionPool>> {
+        None
+    }
 }
 
 /// A pack's change to creative tabs: items removed and added, another icon or name.

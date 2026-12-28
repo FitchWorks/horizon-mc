@@ -350,6 +350,7 @@ enum Focus {
 #[derive(Clone, Debug)]
 enum ConfirmAction {
     Select(String),
+    EnableReloadAnimation(String),
     Import(Vec<std::path::PathBuf>),
 }
 
@@ -373,6 +374,8 @@ pub enum Action {
     Done,
     /// Horizon's own: the options button on the card of this pack, which has Polytone options.
     Options(String),
+    /// Horizon's own: the player confirmed turning on Reload animation to enable a pack.
+    EnableReloadAnimation,
     /// Horizon's own: a pack browser hit the player picked, to download into the
     /// packs folder. The screen does not know where that is.
     BrowsePick(usize),
@@ -416,6 +419,9 @@ pub struct PackScreen {
     pub browsing_allowed: bool,
     /// The packs with Polytone options (#11486): their cards carry an options button.
     pub with_options: std::collections::BTreeSet<String>,
+    /// Packs shipping `assets/horizon/transitions.json` while `reloadAnimation` is off:
+    /// selecting one opens the confirmation dialog to enable Reload animation first.
+    pub with_reload_animations: std::collections::BTreeSet<String>,
     /// The browser's own search box, separate from the one that filters the
     /// player's installed packs.
     browser_search: TextField,
@@ -551,6 +557,7 @@ impl PackScreen {
             browser: None,
             browsing_allowed: false,
             with_options: Default::default(),
+            with_reload_animations: Default::default(),
             backdrop: Backdrop::None,
             browser_icons: Vec::new(),
             browser_search: {
@@ -835,6 +842,10 @@ impl PackScreen {
                 self.open_confirm(id);
                 return true;
             }
+            if self.with_reload_animations.contains(id) {
+                self.open_reload_animation_confirm(id);
+                return true;
+            }
             self.model.activate(s, index, true);
         } else if unsel && left {
             self.model.activate(s, index, false);
@@ -864,11 +875,24 @@ impl PackScreen {
             message: tr(&format!("pack.incompatible.confirm.{}", compat.key())),
         });
     }
+    /// Ask to turn on Horizon's Reload animation setting before selecting a pack
+    /// that defines `assets/horizon/transitions.json`.
+    fn open_reload_animation_confirm(&mut self, id: &str) {
+        self.set_focus(Focus::None);
+        for l in &mut self.lists {
+            l.focused = false;
+        }
+        self.confirm = Some(Confirm {
+            action: ConfirmAction::EnableReloadAnimation(id.to_owned()),
+            title: tr("horizon.pack.reload_animation.confirm.title"),
+            message: tr("horizon.pack.reload_animation.confirm.message"),
+        });
+    }
     /// Winit delivers one event per path; collect a multi-file drop in one confirmation.
     pub fn drop_file(&mut self, path: std::path::PathBuf) {
         if matches!(
             self.confirm.as_ref().map(|c| &c.action),
-            Some(ConfirmAction::Select(_))
+            Some(ConfirmAction::Select(_) | ConfirmAction::EnableReloadAnimation(_))
         ) {
             return;
         }
@@ -936,11 +960,24 @@ impl PackScreen {
                     match c.action {
                         ConfirmAction::Import(paths) => return Action::Import(paths),
                         ConfirmAction::Select(id) => {
+                            if self.with_reload_animations.contains(&id) {
+                                self.open_reload_animation_confirm(&id);
+                                return Action::None;
+                            }
                             if let Some(index) = self.model_index(0, &id) {
                                 self.model.activate(false, index, true);
                                 self.changed = true;
                                 self.populate(Some(&id));
                             }
+                        }
+                        ConfirmAction::EnableReloadAnimation(id) => {
+                            self.with_reload_animations.clear();
+                            if let Some(index) = self.model_index(0, &id) {
+                                self.model.activate(false, index, true);
+                                self.changed = true;
+                                self.populate(Some(&id));
+                            }
+                            return Action::EnableReloadAnimation;
                         }
                     }
                 }
@@ -2666,5 +2703,73 @@ mod hash_tests {
                 assert_eq!(hash_draws(&draws), hash, "desc_len {len}");
             }
         });
+    }
+
+    #[test]
+    fn reload_animation_pack_prompts_and_chains_after_compat_confirm() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let click_confirm = |screen: &mut PackScreen, yes: bool| -> Action {
+            let c = screen.confirm.clone().expect("confirm open");
+            let (_, _, buttons) = screen.confirm_layout(&m, &c);
+            let (bx, by) = buttons[usize::from(!yes)];
+            screen.click(&m, (bx + 10) as f64, (by + 10) as f64)
+        };
+        let click_pack_icon = |screen: &mut PackScreen, id: &str| -> Action {
+            let idx = screen.lists[0]
+                .entries
+                .iter()
+                .position(|e| e.row == Row::Pack(id.into()))
+                .unwrap();
+            let ey = screen.lists[0].entries[idx].y;
+            let ex = screen.lists[0].row_left() + 10;
+            screen.click(&m, ex as f64, (ey + 10) as f64)
+        };
+
+        // Compatible pack in with_reload_animations: No leaves unselected; Yes enables + selects.
+        let mut p1 = pack_info(1, Text::literal("Transitions"), "Trans");
+        p1.id = "file/Trans".into();
+        let mut p2 = pack_info(2, Text::literal("Old"), "Old");
+        p2.id = "file/OldTrans".into();
+        p2.compat = Compat::TooOld;
+        let mut screen = PackScreen::new(
+            &m,
+            Text::literal("Select Packs"),
+            480,
+            320,
+            false,
+            vec![p1, p2],
+            &[],
+        );
+        screen.with_reload_animations.insert("file/Trans".into());
+        screen.with_reload_animations.insert("file/OldTrans".into());
+
+        click_pack_icon(&mut screen, "file/Trans");
+        assert!(screen.confirming());
+        assert_eq!(click_confirm(&mut screen, false), Action::None);
+        assert!(!screen.commit().contains(&"file/Trans".to_owned()));
+
+        // Incompatible pack that also has transitions chains compat -> reload animation confirm.
+        click_pack_icon(&mut screen, "file/OldTrans");
+        assert!(matches!(
+            screen.confirm.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::Select(id)) if id == "file/OldTrans"
+        ));
+        assert_eq!(click_confirm(&mut screen, true), Action::None);
+        assert!(matches!(
+            screen.confirm.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::EnableReloadAnimation(id)) if id == "file/OldTrans"
+        ));
+        assert_eq!(
+            click_confirm(&mut screen, true),
+            Action::EnableReloadAnimation
+        );
+        assert!(screen.commit().contains(&"file/OldTrans".to_owned()));
+        assert!(screen.with_reload_animations.is_empty());
+
+        // With set cleared, selecting another transition pack needs no prompt.
+        click_pack_icon(&mut screen, "file/Trans");
+        assert!(!screen.confirming());
+        assert!(screen.commit().contains(&"file/Trans".to_owned()));
     }
 }

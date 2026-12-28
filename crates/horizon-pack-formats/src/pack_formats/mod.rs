@@ -9,6 +9,7 @@ mod item_bars;
 #[cfg(test)]
 mod lightmap_tests;
 mod lightmaps;
+mod reload_transitions;
 
 use horizon_client_render::resource_source::ResourceSource;
 use std::path::Path;
@@ -65,6 +66,13 @@ impl PackFormats for Formats {
         root: &Path,
     ) -> Vec<Box<dyn horizon_client_render::pack_hooks::TabModifier>> {
         creative_tabs::read(root)
+    }
+
+    fn reload_transitions(
+        &self,
+        root: &ResourceSource,
+    ) -> Option<Arc<horizon_client_render::reload_transition::TransitionPool>> {
+        reload_transitions::load(root)
     }
 }
 

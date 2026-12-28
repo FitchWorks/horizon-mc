@@ -947,6 +947,8 @@
   "horizon.pack.filter.x64": "64x",
   "horizon.pack.addFailed": "The pack could not be added: %s",
   "horizon.pack.options": "Pack Options",
+  "horizon.pack.reload_animation.confirm.title": "Turn on Reload animation to load this pack?",
+  "horizon.pack.reload_animation.confirm.message": "This pack includes custom reload transitions, which require the Reload animation setting to be turned on.",
   "horizon.pack.optionsInfo": "Options of this pack",
   "horizon.pack.options.title": "Pack Options",
   "horizon.pack.options.general": "General",

@@ -684,6 +684,12 @@ impl Loading {
             super::pack_finders::discover(mod_api::PackType::ClientResources, &options.mods)
         });
         self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root, &[], &additional);
+        self.menu.options.pack_configs = packs::pack_configs(&self.vanilla_root);
+        self.menu.options.pack_reload_animations = packs::pack_reload_animations(
+            &self.vanilla_root,
+            &additional,
+            self.settings.extras.reload_animation,
+        );
         self.menu.options.pack_selection = self.settings.resource_packs.clone();
         self.menu.options.pack_screen = None;
         self.menu.options_open = true;
@@ -745,6 +751,7 @@ impl Loading {
                         &[],
                         &paths,
                         &additional,
+                        self.settings.extras.reload_animation,
                     );
                 }
                 Event::DownloadPack(i) => {
@@ -1306,6 +1313,8 @@ impl Loading {
             {
                 if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                     self.menu.pending = None;
+                    self.startup_overlay = None;
+                    self.startup_overlay_prev = None;
                 }
             }
             _ if self.gui.is_none() || self.menu.pending.is_some() => {}
@@ -1476,61 +1485,20 @@ impl Loading {
         Ok(())
     }
 
-    pub(super) fn draw_menu(&mut self, batch: &mut HudBatch) {
+    fn startup_transition_spec(&mut self) -> horizon_client::level_loading::TransitionSpec {
+        horizon_client::reload_transition::select_next(
+            self.startup_transitions.as_deref(),
+            horizon_client::level_loading::TransitionContext::Startup,
+            &mut self.last_startup_transition,
+            &mut self.startup_transition_seq,
+        )
+    }
+
+    fn draw_menu_screen(&mut self, batch: &mut HudBatch) {
         let Some(gui) = &self.gui else {
-            // The pack's screens do not exist yet: the boot screen's animated
-            // wordmark holds the window while they load.
-            horizon_client::ui_theme::draw_boot(
-                &self.boot,
-                batch,
-                self.boot_volume(),
-                &self.vanilla_root,
-                &self.settings.sound_device,
-            );
-            if cfg!(feature = "horizon-extras") {
-                horizon_client::ui_theme::draw_boot_log(
-                    &self.boot,
-                    batch,
-                    &horizon_client::logging::recent_lines(),
-                );
-            }
             return;
         };
-        // Players can also take over after a mouse tab switch, before another key.
-        if !self.menu.options_open
-            && self.menu.win.is_none()
-            && self
-                .menu
-                .title
-                .as_ref()
-                .is_some_and(Title::players_owns_keyboard)
-        {
-            self.menu.clear_key_focus();
-        }
-        // `Gui.setScreen` clears the focus of the screen it leaves
-        // (`Screen.clearFocus`): the title behind the options, and the one
-        // that comes back, start with no button highlighted.
-        let screen = self.menu.key_screen();
-        if super::pad_menu::another_screen_is_front(&mut self.menu.focus_screen, screen) {
-            self.menu.options.clear_click_focus();
-            if let Some(title) = self.menu.title.as_mut()
-                && !matches!(title.mode, horizon_client::title::Mode::MissingMods { .. })
-            {
-                title.focused_button = None;
-            }
-        }
-        if self.menu.pending.is_some() {
-            Game::draw_native_loading_overlay(
-                batch,
-                &gui.atlas,
-                self.progress.line(),
-                self.progress.fraction(),
-                self.settings.file.bool("darkMojangStudiosBackground"),
-                mod_api::LoadingOverlayPhase::Startup,
-            );
-            let (bars, lines) = super::startup_progress::shown();
-            horizon_client::level_loading::draw_mod_progress(batch, &gui.atlas, &bars, &lines);
-        } else if let Some((win, frame)) = &mut self.menu.win {
+        if let Some((win, frame)) = &mut self.menu.win {
             let now = Instant::now();
             // 20 ticks a second: the startup menu runs no tick rate.
             let delta_ticks = now.duration_since(*frame).as_secs_f32() * 20.0;
@@ -1603,6 +1571,116 @@ impl Loading {
                 None, // A ClientHost is not available until the game takes over.
             );
         }
+    }
+
+    pub(super) fn draw_menu(&mut self, batch: &mut HudBatch) {
+        if self.gui.is_none() {
+            // The pack's screens do not exist yet: the boot screen's animated
+            // wordmark holds the window while they load.
+            horizon_client::ui_theme::draw_boot(
+                &self.boot,
+                batch,
+                self.boot_volume(),
+                &self.vanilla_root,
+                &self.settings.sound_device,
+            );
+            if cfg!(feature = "horizon-extras") {
+                horizon_client::ui_theme::draw_boot_log(
+                    &self.boot,
+                    batch,
+                    &horizon_client::logging::recent_lines(),
+                );
+            }
+            return;
+        }
+        // Players can also take over after a mouse tab switch, before another key.
+        if !self.menu.options_open
+            && self.menu.win.is_none()
+            && self
+                .menu
+                .title
+                .as_ref()
+                .is_some_and(Title::players_owns_keyboard)
+        {
+            self.menu.clear_key_focus();
+        }
+        // `Gui.setScreen` clears the focus of the screen it leaves
+        // (`Screen.clearFocus`): the title behind the options, and the one
+        // that comes back, start with no button highlighted.
+        let screen = self.menu.key_screen();
+        if super::pad_menu::another_screen_is_front(&mut self.menu.focus_screen, screen) {
+            self.menu.options.clear_click_focus();
+            if let Some(title) = self.menu.title.as_mut()
+                && !matches!(title.mode, horizon_client::title::Mode::MissingMods { .. })
+            {
+                title.focused_button = None;
+            }
+        }
+        if self.menu.pending.is_some() {
+            #[cfg(feature = "horizon-extras")]
+            let animated = self.settings.extras.reload_animation;
+            #[cfg(not(feature = "horizon-extras"))]
+            let animated = false;
+            if animated {
+                if self.startup_overlay.is_none() {
+                    let spec = self.startup_transition_spec();
+                    self.startup_overlay = Some(
+                        horizon_client::level_loading::ReloadOverlay::with_spec(spec),
+                    );
+                }
+                let now = Instant::now();
+                let delta_ticks = self
+                    .startup_overlay_prev
+                    .replace(now)
+                    .map_or(0.0, |prev| now.duration_since(prev).as_secs_f32() * 20.0);
+                let (_, line, fraction) = self.progress.checkpoint();
+                let frame =
+                    self.startup_overlay
+                        .as_mut()
+                        .unwrap()
+                        .frame(now, fraction, delta_ticks);
+                let (style, logo) = Game::native_loading_overlay_brand(
+                    self.settings.file.bool("darkMojangStudiosBackground"),
+                    batch.width,
+                    batch.height,
+                    mod_api::LoadingOverlayPhase::Startup,
+                    frame.progress,
+                );
+                if !frame.is_opaque(&style) {
+                    self.draw_menu_screen(batch);
+                }
+                let gui = self.gui.as_ref().unwrap();
+                frame.draw_with_line(batch, &gui.atlas, &style, &logo, line);
+                if !matches!(
+                    frame.phase,
+                    horizon_client::level_loading::OverlayPhase::Exit { .. }
+                ) {
+                    let (bars, lines) = super::startup_progress::shown();
+                    horizon_client::level_loading::draw_mod_progress(
+                        batch, &gui.atlas, &bars, &lines,
+                    );
+                }
+            } else {
+                self.startup_overlay = None;
+                self.startup_overlay_prev = None;
+                let gui = self.gui.as_ref().unwrap();
+                Game::draw_native_loading_overlay(
+                    batch,
+                    &gui.atlas,
+                    self.progress.line(),
+                    self.progress.fraction(),
+                    self.settings.file.bool("darkMojangStudiosBackground"),
+                    mod_api::LoadingOverlayPhase::Startup,
+                );
+                let (bars, lines) = super::startup_progress::shown();
+                horizon_client::level_loading::draw_mod_progress(batch, &gui.atlas, &bars, &lines);
+            }
+        } else {
+            self.startup_overlay = None;
+            self.startup_overlay_prev = None;
+            self.draw_menu_screen(batch);
+        }
+        let gui = self.gui.as_ref().unwrap();
         if let Some(focus) = self.menu.key_focus
             && self.menu.pending.is_none()
             && self.menu.win.is_none()
@@ -2001,6 +2079,11 @@ mod tests {
             ui_at: None,
             title_drawn: false,
             menu: StartupMenu::default(),
+            startup_transitions: None,
+            startup_overlay: None,
+            startup_overlay_prev: None,
+            last_startup_transition: None,
+            startup_transition_seq: 0,
             device_recoveries: 0,
             error: None,
         }
@@ -2365,6 +2448,40 @@ mod tests {
         worker.join().unwrap();
         loading.poll_menu_resources().unwrap();
         assert!(matches!(loading.loaded, Some(Err(ref error)) if error == "core failure"));
+    }
+
+    #[cfg(feature = "horizon-extras")]
+    #[test]
+    fn pending_startup_entry_animates_only_when_reload_animation_is_enabled() {
+        let root = std::env::temp_dir().join("horizon-startup-menu-animated-overlay");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let mut loading = loading(receiver);
+        loading.gui = Some(gui(&root));
+        loading.menu.queue_entry(
+            Action::Connect {
+                address: "localhost:25565".into(),
+                lan: true,
+                realm: false,
+                server_name: None,
+            },
+            "Player".into(),
+        );
+        let mut batch = HudBatch::scratch([1280, 720]);
+
+        loading.settings.extras.reload_animation = false;
+        loading.draw_menu(&mut batch);
+        assert!(
+            loading.startup_overlay.is_none(),
+            "static vanilla startup overlay must not create ReloadOverlay"
+        );
+
+        loading.settings.extras.reload_animation = true;
+        loading.draw_menu(&mut batch);
+        assert!(
+            loading.startup_overlay.is_some(),
+            "enabled reload_animation should animate the startup catch-up overlay"
+        );
+        assert!(!batch.vertices.is_empty());
     }
 
     #[test]

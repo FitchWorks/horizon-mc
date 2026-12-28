@@ -300,7 +300,7 @@ impl PackResources {
         // These pack-local resources do not depend on one another. Decode the
         // images and language map together so a custom-sky pack cannot put all
         // of the pack assembly on the critical path behind its own files.
-        let (names, clouds, forcefield, custom_sky, environments, polytone_particles) =
+        let (names, clouds, forcefield, custom_sky, transitions, environments, polytone_particles) =
             std::thread::scope(|scope| {
                 let names = named_scope(scope, "pack.names", || {
                     Names::load(root.source())
@@ -311,6 +311,11 @@ impl PackResources {
                     named_scope(scope, "pack.forcefield", || load_forcefield(root.source()));
                 let custom_sky = named_scope(scope, "pack.custom_sky", || {
                     horizon_client::custom_sky::load(root.source())
+                });
+                let transitions = draws.then(|| {
+                    named_scope(scope, "pack.transitions", || {
+                        horizon_client::pack_hooks::formats().reload_transitions(root.source())
+                    })
                 });
                 let environments =
                     named_scope(scope, "pack.environments", || pack_environments(root));
@@ -324,6 +329,7 @@ impl PackResources {
                     clouds.join().unwrap(),
                     forcefield.join().unwrap(),
                     custom_sky.join().unwrap(),
+                    transitions.and_then(|t| t.join().unwrap()),
                     environments.join().unwrap(),
                     particles.and_then(|particles| particles.join().unwrap()),
                 )
@@ -374,6 +380,7 @@ impl PackResources {
             polytone_particles,
             polytone_post,
             polytone_colors: Arc::new(read_colors(root)),
+            transitions,
             packs_override_leaves: root.packs_override_leaves(),
         }
     }

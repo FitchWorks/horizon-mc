@@ -430,6 +430,11 @@ pub(super) fn run_loading(
         ui_at: None,
         title_drawn: false,
         menu,
+        startup_transitions: None,
+        startup_overlay: None,
+        startup_overlay_prev: None,
+        last_startup_transition: None,
+        startup_transition_seq: 0,
         device_recoveries: 0,
         error: None,
         #[cfg(target_os = "ios")]

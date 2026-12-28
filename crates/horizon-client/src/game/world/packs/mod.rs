@@ -171,6 +171,29 @@ pub(super) fn pack_configs(vanilla: &Path) -> std::collections::BTreeMap<String,
         .map(|p| (p.id, p.polytone_configs))
         .collect()
 }
+/// Pack ids (folder and content-mod packs) containing `assets/horizon/transitions.json`
+/// when `reloadAnimation` is off. Returns empty when already enabled so opening the pack
+/// screen skips scanning.
+pub(super) fn pack_reload_animations(
+    vanilla: &Path,
+    additional: &[Pack],
+    reload_animation: bool,
+) -> std::collections::BTreeSet<String> {
+    if !cfg!(feature = "horizon-extras") || reload_animation {
+        return Default::default();
+    }
+    let discovered = packs::discover(vanilla, &packs_dir());
+    discovered
+        .iter()
+        .chain(additional.iter())
+        .filter(|p| {
+            p.source
+                .open()
+                .is_ok_and(|src| src.contains("assets/horizon/transitions.json"))
+        })
+        .map(|p| p.id.clone())
+        .collect()
+}
 
 /// The confirmation's callback, shared by the startup menu and in-game options.
 pub(super) fn import_resource_packs(
@@ -179,12 +202,14 @@ pub(super) fn import_resource_packs(
     server: &[Pack],
     paths: &[PathBuf],
     additional: &[Pack],
+    reload_animation: bool,
 ) {
     let outcome = packs::import_dropped(paths, &packs_dir(), &packs::DirectoryValidator::game());
     // `onFilesDrop` reloads only when it copied something.
     if outcome.copied {
         ui.update_pack_infos(pack_infos(vanilla, server, additional));
         ui.pack_configs = pack_configs(vanilla);
+        ui.pack_reload_animations = pack_reload_animations(vanilla, additional, reload_animation);
     }
     ui.show_drop_outcome(&outcome);
 }
@@ -215,10 +240,6 @@ impl Game<'_> {
                 .drop_pack(path.to_path_buf(), &self.gui.atlas, size);
         }
     }
-    pub(super) fn resource_pack_infos(&mut self) -> Vec<PackInfo> {
-        let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
-        pack_infos(&self.vanilla_root(), &self.server_packs.active, &additional)
-    }
     pub(super) fn vanilla_root(&self) -> PathBuf {
         if self.ui.vanilla_root.as_os_str().is_empty() {
             self.options.resources.clone()
@@ -243,13 +264,20 @@ impl Game<'_> {
     /// The packs the pack screen offers and the current selection
     /// (`PackSelectionScreen` makes its `PackSelectionModel` from them).
     pub(super) fn refresh_pack_lists(&mut self) {
-        let infos = self.resource_pack_infos();
+        let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
+        let infos = pack_infos(&self.vanilla_root(), &self.server_packs.active, &additional);
         let configs = pack_configs(&self.vanilla_root());
+        let reload_animations = pack_reload_animations(
+            &self.vanilla_root(),
+            &additional,
+            self.settings.extras.reload_animation,
+        );
         let browsing = self.settings.extras.pack_browser;
         let o = &mut self.ui.options;
         o.pack_browser = browsing;
         o.pack_infos = infos;
         o.pack_configs = configs;
+        o.pack_reload_animations = reload_animations;
         o.pack_selection = self.settings.resource_packs.clone();
         o.pack_screen = None;
     }
@@ -291,9 +319,15 @@ impl Game<'_> {
             // Rebuilding the screen would shut the list; keep it and only
             // refresh what the lists read.
             let selection = self.settings.resource_packs.clone();
-            let infos = self.resource_pack_infos();
+            let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
+            let infos = pack_infos(&self.vanilla_root(), &self.server_packs.active, &additional);
             self.ui.options.pack_infos = infos;
             self.ui.options.pack_configs = pack_configs(&self.vanilla_root());
+            self.ui.options.pack_reload_animations = pack_reload_animations(
+                &self.vanilla_root(),
+                &additional,
+                self.settings.extras.reload_animation,
+            );
             self.ui.options.pack_selection = selection;
             self.ui.options.pack_screen = None;
         }
@@ -435,7 +469,8 @@ impl Game<'_> {
         };
         #[cfg(test)]
         let stage = mod_api::testing::inherit_mods(stage);
-        let spec = self.reload_transition_spec();
+        let spec =
+            self.reload_transition_spec(horizon_client::level_loading::TransitionContext::Reload);
         let pack_reload = match self.shader_reload_overlay.take() {
             Some(mut active) if !active.is_finished() => {
                 active.continue_with_spec(spec);
@@ -452,23 +487,37 @@ impl Game<'_> {
         self.reload_overlay_shown()
     }
     /// Whether the overlay covers the frame and takes input: a reload is in
-    /// flight and `reload_overlay` was not cancelled on its last frame.
+    /// flight, its transition blocks input, and `reload_overlay` was not cancelled.
     pub(in crate::game) fn reload_overlay_shown(&self) -> bool {
-        self.pack_reload.is_some() && !self.reload_overlay_hidden
+        self.pack_reload
+            .as_ref()
+            .is_some_and(|r| r.overlay.blocks_input())
+            && !self.reload_overlay_hidden
     }
-    /// The active [`TransitionSpec`] configured by the player (always static vanilla
-    /// when `horizon-extras` is disabled).
+    /// The active [`TransitionSpec`] configured by the player and loaded resource packs
+    /// (always static vanilla when `horizon-extras` is disabled or `reloadAnimation` is off).
     pub(in crate::game) fn reload_transition_spec(
-        &self,
+        &mut self,
+        context: horizon_client::level_loading::TransitionContext,
     ) -> horizon_client::level_loading::TransitionSpec {
         #[cfg(feature = "horizon-extras")]
         let animated = self.settings.extras.reload_animation;
         #[cfg(not(feature = "horizon-extras"))]
         let animated = false;
-        if animated {
-            horizon_client::level_loading::TransitionSpec::default_animated()
+        let spec = if animated {
+            horizon_client::reload_transition::select_next(
+                self.pack.transitions.as_deref(),
+                context,
+                &mut self.last_reload_transition,
+                &mut self.reload_transition_seq,
+            )
         } else {
             horizon_client::level_loading::TransitionSpec::static_vanilla()
+        };
+        if context == horizon_client::level_loading::TransitionContext::Shader {
+            spec.for_shader_compile()
+        } else {
+            spec
         }
     }
     /// `LoadingOverlay.tick` once the reload is done: the staged pack is

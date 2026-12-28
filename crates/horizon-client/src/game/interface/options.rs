@@ -344,9 +344,19 @@ impl Game<'_> {
             .is_some_and(|(_, seen)| *seen != signature);
         self.pack_folder = Some((now, signature));
         if changed {
-            let infos = self.resource_pack_infos();
+            let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
+            let infos = super::packs::pack_infos(
+                &self.vanilla_root(),
+                &self.server_packs.active,
+                &additional,
+            );
             self.ui.options.update_pack_infos(infos);
             self.ui.options.pack_configs = super::packs::pack_configs(&self.vanilla_root());
+            self.ui.options.pack_reload_animations = super::packs::pack_reload_animations(
+                &self.vanilla_root(),
+                &additional,
+                self.settings.extras.reload_animation,
+            );
         }
     }
     pub(super) fn draw_options(&mut self, batch: &mut HudBatch) {
@@ -666,6 +676,7 @@ impl Game<'_> {
                         &self.server_packs.active,
                         &paths,
                         &additional,
+                        self.settings.extras.reload_animation,
                     );
                 }
                 // Horizon's own Add button: the screen picked a hit, the game

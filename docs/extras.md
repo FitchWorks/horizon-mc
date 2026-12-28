@@ -41,6 +41,10 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
 
 ## The extras
 
+### Reload animation (`reloadAnimation`, default off)
+- Animates resource/shader reloads and the Wave 2 startup catch-up screen (opening a world or server before background loading finishes), and enables custom pack transitions from `assets/horizon/transitions.json` ([reload-transitions.md](reload-transitions.md)).
+- Off, reloads keep vanilla's fade; selecting a resource or content-mod pack with `assets/horizon/transitions.json` prompts before turning the setting on.
+
 ### Spyglass look at the poles (`spyglassPolarLook`, default off)
 - Looking up or down with a spyglass, the two axes of the look no longer cross the
   screen at the same rate: a small yaw turn of `d` degrees moves the picture sideways

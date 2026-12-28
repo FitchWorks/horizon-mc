@@ -95,6 +95,11 @@ pub(super) struct Loading {
     pub(super) ui_at: Option<Instant>,
     pub(super) title_drawn: bool,
     pub(super) menu: startup_menu::StartupMenu,
+    pub(super) startup_transitions: Option<Arc<horizon_client::level_loading::TransitionPool>>,
+    pub(super) startup_overlay: Option<horizon_client::level_loading::ReloadOverlay>,
+    pub(super) startup_overlay_prev: Option<Instant>,
+    pub(super) last_startup_transition: Option<usize>,
+    pub(super) startup_transition_seq: u64,
     /// How often this start has rebuilt its renderer after a device loss (`recover_device`).
     pub(super) device_recoveries: u8,
     pub(super) error: Option<Box<dyn std::error::Error>>,
@@ -442,6 +447,8 @@ impl Loading {
             let (dir, native) = (Game::game_dir(), &options.mods.native);
             super::startup_menu::list_menu_mods(&mut self.settings.mods, &dir, native);
         }
+        self.startup_transitions =
+            horizon_client::pack_hooks::formats().reload_transitions(&source);
         self.menu.set_root(
             root,
             source,
@@ -730,6 +737,11 @@ impl Loading {
         game.fullscreen = self.fullscreen;
         game.panorama_rotation = self.panorama_rotation;
         self.menu.handoff(&mut game);
+        if let Some(overlay) = self.startup_overlay.take() {
+            game.startup_reload_overlay = Some((overlay, self.progress.line()));
+            game.last_reload_transition = self.last_startup_transition;
+        }
+        self.startup_overlay_prev = None;
         if game.title.is_some() && game.options.benchmark.is_none() && !game.options.offscreen {
             super::graphics_tuning::ready_at_title(&self.vanilla_root, &game.settings);
         }
