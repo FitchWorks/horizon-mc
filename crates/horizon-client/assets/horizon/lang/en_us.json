@@ -948,7 +948,7 @@
   "horizon.pack.addFailed": "The pack could not be added: %s",
   "horizon.pack.options": "Pack Options",
   "horizon.pack.reload_animation.confirm.title": "Enable animations on reload screens?",
-  "horizon.pack.reload_animation.confirm.message": "This pack adds custom reload transitions, which require the Reload animation setting in Horizon Extras. You can turn it back off there anytime.",
+  "horizon.pack.reload_animation.confirm.message": "This pack adds custom reload transitions, which require the \"Reload animation\" setting in Horizon Extras. You can turn it back off there anytime.",
   "horizon.pack.optionsInfo": "Options of this pack",
   "horizon.pack.options.title": "Pack Options",
   "horizon.pack.options.general": "General",
