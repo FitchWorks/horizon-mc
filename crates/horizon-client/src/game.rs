@@ -9097,6 +9097,11 @@ impl Game<'_> {
             horizon_client::widgets::begin_screen(|| {
                 screen_info::level_loading(progress, &screen_info::tr)
             });
+            let startup_overlay = self
+                .renderer
+                .as_ref()
+                .map(|r| [r.config.width, r.config.height])
+                .and_then(|s| self.step_startup_reload_overlay(s));
             if let Some(renderer) = &mut self.renderer {
                 let mut hud = HudBatch::new(
                     [renderer.config.width, renderer.config.height],
@@ -9121,6 +9126,9 @@ impl Game<'_> {
                     drawn_progress,
                     &style,
                 );
+                if let Some((frame, overlay_style, logo, line)) = startup_overlay {
+                    frame.draw_with_line(&mut hud, &self.gui.atlas, &overlay_style, &logo, line);
+                }
                 pr.lap("pr_loading");
                 drop(prepare);
                 return renderer.render(&loading_frame(&hud));
@@ -9128,6 +9136,14 @@ impl Game<'_> {
             return Ok(false);
         }
         if self.pending_entry.is_some() && !self.graphics_api_shown() {
+            let startup_overlay = if self.rest_loader.is_some() {
+                self.renderer
+                    .as_ref()
+                    .map(|r| [r.config.width, r.config.height])
+                    .and_then(|s| self.step_startup_reload_overlay(s))
+            } else {
+                None
+            };
             if let (Some(renderer), Some(loader)) = (&mut self.renderer, &self.rest_loader) {
                 horizon_client::widgets::begin_screen(|| {
                     screen_info::level_loading(Some(loader.progress.fraction()), &screen_info::tr)
@@ -9142,6 +9158,9 @@ impl Game<'_> {
                     loader.progress.line(),
                     loader.progress.fraction(),
                 );
+                if let Some((frame, overlay_style, logo, line)) = startup_overlay {
+                    frame.draw_with_line(&mut hud, &self.gui.atlas, &overlay_style, &logo, line);
+                }
                 pr.lap("pr_loading");
                 drop(prepare);
                 return renderer.render(&loading_frame(&hud));
@@ -9204,34 +9223,7 @@ impl Game<'_> {
                 (frame, style, logo, "")
             })
         } else if self.startup_reload_overlay.is_some() {
-            let now = Instant::now();
-            let mut active = None;
-            if let Some((overlay, line)) = &mut self.startup_reload_overlay {
-                if self.pending_entry.is_none()
-                    && self.rest_loader.is_none()
-                    && !overlay.is_finished()
-                    && overlay.ready_to_finish(now)
-                {
-                    overlay.finish(now);
-                }
-                if overlay.complete(now) {
-                    self.startup_reload_overlay = None;
-                } else {
-                    let frame = overlay.frame(now, 1.0, self.frame_ticks);
-                    active = Some((frame, *line));
-                }
-            }
-            active.map(|(frame, line)| {
-                let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
-                let (style, logo) = Self::native_loading_overlay_brand(
-                    self.settings.file.bool("darkMojangStudiosBackground"),
-                    gui.width,
-                    gui.height,
-                    mod_api::LoadingOverlayPhase::Startup,
-                    frame.progress,
-                );
-                (frame, style, logo, line)
-            })
+            self.step_startup_reload_overlay(size)
         } else if self.title.is_some() || self.screen != Screen::Playing || self.player.is_none() {
             // The title and disconnect screens never run the shader build, so drop any
             // shader overlay rather than letting it stick.
@@ -9894,6 +9886,7 @@ impl Game<'_> {
             && self.screen == Screen::Playing
             && self.player.is_some()
             && self.pack_reload.is_none()
+            && self.startup_reload_overlay.is_none()
             && self.shader_reload_overlay.is_none()
             && self
                 .renderer
@@ -10327,6 +10320,45 @@ impl Game<'_> {
         *self.skin_frame.get_mut() = skin;
         self.see_through_vertices = see_through;
         result
+    }
+
+    fn step_startup_reload_overlay(
+        &mut self,
+        size: [u32; 2],
+    ) -> Option<(
+        horizon_client::level_loading::ReloadFrame,
+        mod_api::LoadingOverlayStyle,
+        LoadingOverlayLogo,
+        &'static str,
+    )> {
+        let now = Instant::now();
+        let mut active = None;
+        if let Some((overlay, line)) = &mut self.startup_reload_overlay {
+            if self.pending_entry.is_none()
+                && self.rest_loader.is_none()
+                && !overlay.is_finished()
+                && overlay.ready_to_finish(now)
+            {
+                overlay.finish(now);
+            }
+            if overlay.complete(now) {
+                self.startup_reload_overlay = None;
+            } else {
+                let frame = overlay.frame(now, 1.0, self.frame_ticks);
+                active = Some((frame, *line));
+            }
+        }
+        active.map(|(frame, line)| {
+            let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+            let (style, logo) = Self::native_loading_overlay_brand(
+                self.settings.file.bool("darkMojangStudiosBackground"),
+                gui.width,
+                gui.height,
+                mod_api::LoadingOverlayPhase::Startup,
+                frame.progress,
+            );
+            (frame, style, logo, line)
+        })
     }
 
     /// Takes `hud_batch` for this frame's HUD; the frame gives it back when it ends.

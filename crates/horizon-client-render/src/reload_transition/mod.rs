@@ -81,36 +81,20 @@ impl Dim {
         px: 0.0,
     };
 
-    pub const fn u(v: f32) -> Self {
-        Self { u: v, ..Self::ZERO }
+    pub const fn u(u: f32) -> Self {
+        Self { u, ..Self::ZERO }
     }
 
-    pub const fn lh(v: f32) -> Self {
-        Self {
-            lh: v,
-            ..Self::ZERO
-        }
+    pub const fn w(w: f32) -> Self {
+        Self { w, ..Self::ZERO }
     }
 
-    pub const fn w(pct: f32) -> Self {
-        Self {
-            w: pct,
-            ..Self::ZERO
-        }
+    pub const fn h(h: f32) -> Self {
+        Self { h, ..Self::ZERO }
     }
 
-    pub const fn h(pct: f32) -> Self {
-        Self {
-            h: pct,
-            ..Self::ZERO
-        }
-    }
-
-    pub const fn px(v: f32) -> Self {
-        Self {
-            px: v,
-            ..Self::ZERO
-        }
+    pub const fn px(px: f32) -> Self {
+        Self { px, ..Self::ZERO }
     }
 
     pub fn eval(self, vw: f32, vh: f32, unit: f32, lh: f32) -> f32 {
@@ -331,6 +315,12 @@ pub struct Keyframe<T> {
     pub ease: Easing,
 }
 
+impl<T> Keyframe<T> {
+    pub const fn new(ms: f32, value: T, ease: Easing) -> Self {
+        Self { ms, value, ease }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track<T>(pub Vec<Keyframe<T>>);
 
@@ -341,22 +331,10 @@ impl<T> Default for Track<T> {
 }
 
 impl<T: Copy> Track<T> {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn two(from: T, to: T, start_ms: f32, end_ms: f32, ease: Easing) -> Self {
         Self(vec![
-            Keyframe {
-                ms: start_ms,
-                value: from,
-                ease: Easing::Linear,
-            },
-            Keyframe {
-                ms: end_ms,
-                value: to,
-                ease,
-            },
+            Keyframe::new(start_ms, from, Easing::Linear),
+            Keyframe::new(end_ms, to, ease),
         ])
     }
 
@@ -659,6 +637,10 @@ pub struct TransitionScene {
 
 impl TransitionScene {
     pub fn static_vanilla() -> Arc<Self> {
+        let fade_out = || PhaseTracks {
+            alpha: Some(Track::two(1.0, 0.0, 0.0, 1000.0, Easing::Linear)),
+            ..Default::default()
+        };
         let bg = Layer {
             kind: LayerKind::Rect {
                 color: Some(ColorSource::Background),
@@ -669,13 +651,15 @@ impl TransitionScene {
             w: Dim::w(100.0),
             h: Dim::h(100.0),
             enter: Some(PhaseTracks {
-                alpha: Some(Track::two(0.15, 1.0, 0.0, 500.0, Easing::Linear)),
+                // Match vanilla's max(t, 0.15) linear backdrop curve over 500 ms.
+                alpha: Some(Track(vec![
+                    Keyframe::new(0.0, 0.15, Easing::Linear),
+                    Keyframe::new(75.0, 0.15, Easing::Linear),
+                    Keyframe::new(500.0, 1.0, Easing::Linear),
+                ])),
                 ..Default::default()
             }),
-            exit: Some(PhaseTracks {
-                alpha: Some(Track::two(1.0, 0.0, 0.0, 1000.0, Easing::Linear)),
-                ..Default::default()
-            }),
+            exit: Some(fade_out()),
             ..Default::default()
         };
         let logo = Layer {
@@ -684,10 +668,7 @@ impl TransitionScene {
                 alpha: Some(Track::two(0.0, 1.0, 0.0, 500.0, Easing::Linear)),
                 ..Default::default()
             }),
-            exit: Some(PhaseTracks {
-                alpha: Some(Track::two(1.0, 0.0, 0.0, 1000.0, Easing::Linear)),
-                ..Default::default()
-            }),
+            exit: Some(fade_out()),
             ..Default::default()
         };
         Arc::new(Self {
@@ -705,94 +686,62 @@ impl TransitionScene {
     }
 
     pub fn portal_passthrough() -> Arc<Self> {
-        let top_curtain = Layer {
-            kind: LayerKind::Rect {
-                color: Some(ColorSource::Background),
-                border: None,
-            },
-            anchor: Anchor::HorizonTop,
-            pivot: Pivot::Bottom,
-            w: Dim::w(100.0),
-            h: Dim::h(100.0),
-            enter: Some(PhaseTracks {
-                alpha: Some(Track::two(0.0, 1.0, 0.0, 350.0, Easing::OutCubic)),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let bottom_curtain = Layer {
-            kind: LayerKind::Rect {
-                color: Some(ColorSource::Background),
-                border: None,
-            },
-            anchor: Anchor::HorizonBottom,
-            pivot: Pivot::Top,
-            w: Dim::w(100.0),
-            h: Dim::h(100.0),
-            enter: Some(PhaseTracks {
-                alpha: Some(Track::two(0.0, 1.0, 0.0, 350.0, Easing::OutCubic)),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        // Covers the horizon slit during Enter/Hold/BarClear so the background is solid;
-        // omitted during Exit so the dissolving horizon line opens directly onto the world.
-        let slit_fill = Layer {
-            kind: LayerKind::Rect {
-                color: Some(ColorSource::Background),
-                border: None,
-            },
-            anchor: Anchor::HorizonTop,
-            pivot: Pivot::Top,
-            w: Dim::w(100.0),
-            h: Dim::u(1.0),
-            phases: PhaseMask(PhaseMask::ENTER | PhaseMask::HOLD | PhaseMask::BAR_CLEAR),
-            enter: Some(PhaseTracks {
-                alpha: Some(Track::two(0.0, 1.0, 0.0, 350.0, Easing::OutCubic)),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let pillar = |anchor, pivot, x, color| Layer {
+        let rect = |color, anchor, pivot, x, w, h| Layer {
             kind: LayerKind::Rect {
                 color: Some(color),
                 border: None,
             },
             anchor,
             pivot,
-            x: Dim::u(x),
-            w: Dim::u(2.0),
-            h: Dim::u(4.0),
-            enter: Some(PhaseTracks {
-                alpha: Some(Track::two(0.0, 1.0, 0.0, 350.0, Easing::OutCubic)),
-                ..Default::default()
-            }),
+            x,
+            w,
+            h,
             ..Default::default()
         };
-        let horizon_line = Layer {
-            kind: LayerKind::Rect {
-                color: Some(ColorSource::Accent),
-                border: None,
-            },
-            anchor: Anchor::HorizonTop,
-            pivot: Pivot::Top,
-            w: Dim::w(100.0),
-            h: Dim::u(1.0),
-            enter: Some(PhaseTracks {
-                alpha: Some(Track::two(0.0, 1.0, 0.0, 350.0, Easing::OutCubic)),
-                ..Default::default()
-            }),
-            exit: Some(PhaseTracks {
-                alpha: Some(Track::two(1.0, 0.0, 0.0, 350.0, Easing::InOutQuad)),
-                ..Default::default()
-            }),
+        let mut slit_fill = rect(
+            ColorSource::Background,
+            Anchor::HorizonTop,
+            Pivot::Top,
+            Dim::ZERO,
+            Dim::w(100.0),
+            Dim::u(1.0),
+        );
+        // Covers the horizon slit until Exit, when it opens directly onto the world.
+        slit_fill.phases = PhaseMask(PhaseMask::ENTER | PhaseMask::HOLD | PhaseMask::BAR_CLEAR);
+        let mut horizon_line = rect(
+            ColorSource::Accent,
+            Anchor::HorizonTop,
+            Pivot::Top,
+            Dim::ZERO,
+            Dim::w(100.0),
+            Dim::u(1.0),
+        );
+        horizon_line.exit = Some(PhaseTracks {
+            alpha: Some(Track::two(1.0, 0.0, 0.0, 350.0, Easing::InOutQuad)),
             ..Default::default()
+        });
+        let pillar = |anchor, pivot, x, color| {
+            rect(color, anchor, pivot, Dim::u(x), Dim::u(2.0), Dim::u(4.0))
         };
         let plane = Layer {
             kind: LayerKind::Group {
                 children: vec![
-                    top_curtain,
-                    bottom_curtain,
+                    rect(
+                        ColorSource::Background,
+                        Anchor::HorizonTop,
+                        Pivot::Bottom,
+                        Dim::ZERO,
+                        Dim::w(100.0),
+                        Dim::h(100.0),
+                    ),
+                    rect(
+                        ColorSource::Background,
+                        Anchor::HorizonBottom,
+                        Pivot::Top,
+                        Dim::ZERO,
+                        Dim::w(100.0),
+                        Dim::h(100.0),
+                    ),
                     slit_fill,
                     pillar(
                         Anchor::HorizonTop,
@@ -821,6 +770,10 @@ impl TransitionScene {
                     horizon_line,
                 ],
             },
+            enter: Some(PhaseTracks {
+                alpha: Some(Track::two(0.0, 1.0, 0.0, 350.0, Easing::OutCubic)),
+                ..Default::default()
+            }),
             exit: Some(PhaseTracks {
                 zoom: Some(ZoomTrack {
                     track: Track::two(
@@ -983,21 +936,17 @@ impl TransitionPool {
             }
             SelectionMode::Random => weighted_pick(&candidates, &self.entries, seed),
             SelectionMode::RandomNoRepeat => {
-                if candidates.len() == 1 {
-                    candidates[0]
+                let filtered: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&i| Some(i) != *last_index)
+                    .collect();
+                let pool = if filtered.is_empty() {
+                    &candidates
                 } else {
-                    let filtered: Vec<usize> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|&i| Some(i) != *last_index)
-                        .collect();
-                    let pool = if filtered.is_empty() {
-                        &candidates
-                    } else {
-                        &filtered
-                    };
-                    weighted_pick(pool, &self.entries, seed)
-                }
+                    &filtered
+                };
+                weighted_pick(pool, &self.entries, seed)
             }
         };
         *last_index = Some(chosen);

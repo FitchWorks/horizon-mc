@@ -695,7 +695,8 @@ impl Loading {
         });
         self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root, &[], &additional);
         self.menu.options.pack_configs = packs::pack_configs(&self.vanilla_root);
-        self.menu.options.pack_reload_animations = packs::pack_reload_animations(
+        packs::sync_reload_animations(
+            &mut self.menu.options,
             &self.vanilla_root,
             &additional,
             self.settings.extras.reload_animation,
@@ -720,6 +721,22 @@ impl Loading {
                     self.save_menu_settings();
                     self.settings.keys.sync_action_bindings();
                     self.apply_menu_settings();
+                    if self.menu.options.pack_reload_animations_for
+                        != self.settings.extras.reload_animation
+                    {
+                        let additional = self.options.as_ref().map_or_else(Vec::new, |options| {
+                            super::pack_finders::discover(
+                                mod_api::PackType::ClientResources,
+                                &options.mods,
+                            )
+                        });
+                        packs::sync_reload_animations(
+                            &mut self.menu.options,
+                            &self.vanilla_root,
+                            &additional,
+                            self.settings.extras.reload_animation,
+                        );
+                    }
                 }
                 Event::SliderDrag => {
                     self.apply_menu_settings();
@@ -2477,22 +2494,35 @@ mod tests {
             },
             "Player".into(),
         );
-        let mut batch = HudBatch::scratch([1280, 720]);
-
+        let mut disabled_batch = HudBatch::scratch([1280, 720]);
         loading.settings.extras.reload_animation = false;
-        loading.draw_menu(&mut batch);
+        loading.draw_menu(&mut disabled_batch);
         assert!(
             loading.startup_overlay.is_none(),
             "static vanilla startup overlay must not create ReloadOverlay"
         );
 
+        let mut instant = horizon_client::level_loading::TransitionSpec::static_vanilla();
+        instant.timing.enter_ms = 0;
+        loading.startup_transitions = Some(Arc::new(
+            horizon_client::reload_transition::TransitionPool {
+                selection: horizon_client::reload_transition::SelectionMode::First,
+                entries: vec![horizon_client::reload_transition::PoolEntry {
+                    id: "test:instant".into(),
+                    weight: 1,
+                    contexts: horizon_client::reload_transition::CONTEXT_STARTUP,
+                    spec: instant,
+                }],
+            },
+        ));
+        let mut enabled_batch = HudBatch::scratch([1280, 720]);
         loading.settings.extras.reload_animation = true;
-        loading.draw_menu(&mut batch);
+        loading.draw_menu(&mut enabled_batch);
         assert!(
             loading.startup_overlay.is_some(),
             "enabled reload_animation should animate the startup catch-up overlay"
         );
-        assert!(!batch.vertices.is_empty());
+        assert!(!enabled_batch.vertices.is_empty());
     }
 
     #[test]

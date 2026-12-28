@@ -569,6 +569,8 @@ pub enum OverlayPhase {
 pub struct ReloadOverlay {
     spec: TransitionSpec,
     started: Option<Instant>,
+    enter_completed: bool,
+    hold_started: Option<Instant>,
     full_at: Option<Instant>,
     finished: Option<Instant>,
     progress: f32,
@@ -588,8 +590,30 @@ pub struct ReloadFrame {
     pub logo_alpha: u8,
     pub bar_alpha: Option<u8>,
     pub phase: OverlayPhase,
-    elapsed_total_ms: f32,
-    spec: TransitionSpec,
+    pub(crate) elapsed_total_ms: f32,
+    pub(crate) hold_elapsed_ms: f32,
+    pub(crate) spec: TransitionSpec,
+}
+
+#[cfg(test)]
+impl ReloadFrame {
+    pub(crate) fn for_scene(
+        spec: TransitionSpec,
+        phase: OverlayPhase,
+        progress: f32,
+        bar_alpha: Option<u8>,
+    ) -> Self {
+        Self {
+            progress,
+            background_alpha: 255,
+            logo_alpha: 255,
+            bar_alpha,
+            phase,
+            elapsed_total_ms: 0.0,
+            hold_elapsed_ms: 0.0,
+            spec,
+        }
+    }
 }
 
 impl ReloadOverlay {
@@ -597,6 +621,8 @@ impl ReloadOverlay {
         Self {
             spec: spec.validated(),
             started: None,
+            enter_completed: false,
+            hold_started: None,
             full_at: None,
             finished: None,
             progress: 0.0,
@@ -608,6 +634,8 @@ impl ReloadOverlay {
     /// replaying its enter phase or letting the progress bar move backwards.
     pub fn continue_with_spec(&mut self, spec: TransitionSpec) {
         self.spec = spec.validated();
+        self.enter_completed = true;
+        self.hold_started.get_or_insert_with(Instant::now);
         self.finished = None;
         self.full_at = None;
         self.progress_floor = self.progress.clamp(0.0, 0.95);
@@ -681,11 +709,13 @@ impl ReloadOverlay {
         let timing = self.spec.timing;
         let phase = match self.finished {
             None => {
-                if elapsed_total_ms < timing.enter_ms as f32 {
+                if !self.enter_completed && elapsed_total_ms < timing.enter_ms as f32 {
                     OverlayPhase::Enter {
                         elapsed_ms: elapsed_total_ms,
                     }
                 } else {
+                    self.enter_completed = true;
+                    self.hold_started.get_or_insert(now);
                     OverlayPhase::Hold
                 }
             }
@@ -704,6 +734,11 @@ impl ReloadOverlay {
                 }
             }
         };
+        let hold_elapsed_ms = if phase == OverlayPhase::Hold {
+            self.hold_started.map_or(0.0, elapsed)
+        } else {
+            0.0
+        };
 
         let background_alpha = eval_backdrop_alpha(&self.spec, phase);
         let logo_alpha = eval_mark_alpha(&self.spec, phase);
@@ -719,6 +754,7 @@ impl ReloadOverlay {
             bar_alpha,
             phase,
             elapsed_total_ms,
+            hold_elapsed_ms,
             spec: self.spec.clone(),
         }
     }
@@ -829,19 +865,7 @@ impl ReloadFrame {
         logo: &[LogoFill],
         line: &str,
     ) {
-        draw_scene(
-            &self.spec.scene,
-            self.spec.timing,
-            self.phase,
-            self.elapsed_total_ms,
-            self.progress,
-            self.bar_alpha,
-            batch,
-            atlas,
-            style,
-            logo,
-            line,
-        );
+        draw_scene(self, batch, atlas, style, logo, line);
     }
 }
 
@@ -1911,5 +1935,96 @@ mod tracker_tests {
             exit_without.vertices.len(),
             "stage text must clear with the progress bar on exit"
         );
+    }
+
+    #[test]
+    fn continue_with_spec_does_not_replay_enter_for_longer_spec() {
+        let mut overlay = ReloadOverlay::with_spec(TransitionSpec::default_animated());
+        let start = Instant::now();
+        overlay.frame(start, 0.0, 0.0);
+        assert_eq!(
+            overlay
+                .frame(start + Duration::from_millis(500), 0.5, 1.0)
+                .phase,
+            OverlayPhase::Hold
+        );
+        let mut longer = TransitionSpec::default_animated();
+        longer.timing.enter_ms = 1500;
+        overlay.continue_with_spec(longer);
+        assert_eq!(
+            overlay
+                .frame(start + Duration::from_millis(600), 0.5, 1.0)
+                .phase,
+            OverlayPhase::Hold
+        );
+    }
+
+    #[test]
+    fn static_vanilla_backdrop_emits_max_floor_alpha_at_midpoint() {
+        let atlas = HudAtlas::boot();
+        let style = stock_style();
+        let mut overlay = ReloadOverlay::with_spec(TransitionSpec::static_vanilla());
+        let start = Instant::now();
+        overlay.frame(start, 0.0, 0.0);
+        let mid = overlay.frame(start + Duration::from_millis(250), 0.5, 1.0);
+        assert_eq!(mid.background_alpha, 128);
+        let mut batch = HudBatch::scratch([320, 180]);
+        mid.draw(&mut batch, &atlas, &style, &[]);
+        let bg_alpha = (batch.vertices[0].color >> 24) as u8;
+        assert_eq!(bg_alpha, 128);
+    }
+
+    #[test]
+    fn hold_phase_tracks_advance_over_hold_elapsed_time() {
+        use crate::reload_transition::Dim;
+        use crate::reload_transition::{
+            Anchor, ColorSource, Layer, LayerKind, PhaseTracks, Pivot, Track,
+        };
+        let scene = std::sync::Arc::new(TransitionScene {
+            layers: vec![Layer {
+                kind: LayerKind::Rect {
+                    color: Some(ColorSource::Background),
+                    border: None,
+                },
+                anchor: Anchor::TopLeft,
+                pivot: Pivot::TopLeft,
+                w: Dim::px(10.0),
+                h: Dim::px(10.0),
+                hold: Some(PhaseTracks {
+                    alpha: Some(Track::two(0.0, 1.0, 0.0, 100.0, Easing::Linear)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            bar: BarMode::Hidden,
+            opaque_during_hold: false,
+            block_input: false,
+            vanilla_alpha_rounding: false,
+        });
+        let spec = TransitionSpec {
+            timing: TimingSpec {
+                enter_ms: 0,
+                min_total_ms: 500,
+                wait_for_full_bar: false,
+                full_hold_ms: 0,
+                bar_clear_ms: 0,
+                exit_ms: 0,
+            },
+            scene,
+        };
+        let atlas = HudAtlas::boot();
+        let style = stock_style();
+        let mut overlay = ReloadOverlay::with_spec(spec);
+        let start = Instant::now();
+        let f0 = overlay.frame(start, 0.0, 0.0);
+        assert_eq!(f0.phase, OverlayPhase::Hold);
+        let mut b0 = HudBatch::scratch([64, 64]);
+        f0.draw(&mut b0, &atlas, &style, &[]);
+        assert!(b0.vertices.is_empty());
+        let f1 = overlay.frame(start + Duration::from_millis(120), 0.0, 1.0);
+        assert_eq!(f1.phase, OverlayPhase::Hold);
+        let mut b1 = HudBatch::scratch([64, 64]);
+        f1.draw(&mut b1, &atlas, &style, &[]);
+        assert!(!b1.vertices.is_empty());
     }
 }

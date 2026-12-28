@@ -1,10 +1,11 @@
 //! Scene evaluation and HUD batch emission for [`super::TransitionScene`].
 
-use super::{BarMode, Dim, Layer, LayerKind, PhaseTracks, SpriteKey, TransitionScene};
+use super::{BarMode, Dim, Layer, LayerKind, PhaseTracks, SpriteKey};
 use crate::{
     hud::{HudAtlas, HudBatch, Rect},
     level_loading::{
-        LogoFill, OverlayPhase, TimingSpec, draw_bar, draw_styled_rect, faded, logo_layout,
+        LogoFill, OverlayPhase, ReloadFrame, TimingSpec, draw_bar, draw_styled_rect, faded,
+        logo_layout,
     },
 };
 use mod_api::LoadingOverlayStyle;
@@ -82,10 +83,10 @@ pub(super) fn mix_argb(a: u32, b: u32, t: f32) -> u32 {
     out
 }
 
-fn phase_ms(phase: OverlayPhase, timing: TimingSpec) -> f32 {
+fn phase_ms(phase: OverlayPhase, timing: TimingSpec, hold_elapsed_ms: f32) -> f32 {
     match phase {
         OverlayPhase::Enter { elapsed_ms } => elapsed_ms,
-        OverlayPhase::Hold => 0.0,
+        OverlayPhase::Hold => hold_elapsed_ms,
         OverlayPhase::BarClear { t } => t * timing.bar_clear_ms as f32,
         OverlayPhase::Exit { t } => t * timing.exit_ms as f32,
     }
@@ -110,18 +111,16 @@ fn to_u8_alpha(alpha: f32, ceil_mode: bool) -> u8 {
 }
 
 pub(crate) fn draw_scene(
-    scene: &TransitionScene,
-    timing: TimingSpec,
-    phase: OverlayPhase,
-    elapsed_total_ms: f32,
-    progress: f32,
-    bar_alpha: Option<u8>,
+    frame: &ReloadFrame,
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     style: &LoadingOverlayStyle,
     logo: &[LogoFill],
     line: &str,
 ) {
+    let scene = &frame.spec.scene;
+    let timing = frame.spec.timing;
+    let phase = frame.phase;
     let (vw, vh) = (batch.width, batch.height);
     let (_, _, half_width, logo_height) = logo_layout(vw, vh);
     let cx = ((vw as i32) / 2) as f32;
@@ -140,9 +139,9 @@ pub(crate) fn draw_scene(
         line_bottom,
         z_clear: portal_z_clear(vw, vh, unit),
         phase,
-        phase_ms: phase_ms(phase, timing),
-        elapsed_total_ms,
-        progress: progress.clamp(0.0, 1.0),
+        phase_ms: phase_ms(phase, timing, frame.hold_elapsed_ms),
+        elapsed_total_ms: frame.elapsed_total_ms,
+        progress: frame.progress.clamp(0.0, 1.0),
         vanilla_alpha: scene.vanilla_alpha_rounding,
         style,
         logo,
@@ -152,7 +151,7 @@ pub(crate) fn draw_scene(
         draw_layer(layer, inh, &ctx, batch, atlas);
     }
     if matches!(scene.bar, BarMode::Default(_))
-        && let Some(alpha) = bar_alpha
+        && let Some(alpha) = frame.bar_alpha
     {
         draw_bar(batch, atlas, half_width, ctx.progress, style, alpha, line);
     }
@@ -170,42 +169,26 @@ fn draw_layer(
     }
     let tracks = active_tracks(layer, ctx.phase);
     let mut local_alpha = layer.alpha;
-    let mut local_dx = 0.0;
-    let mut local_dy = 0.0;
-    let mut scale_x = 1.0;
-    let mut scale_y = 1.0;
-    let mut local_zoom = 1.0;
+    let (mut local_dx, mut local_dy, mut scale_x, mut scale_y, mut local_zoom) =
+        (0.0, 0.0, 1.0, 1.0, 1.0);
     if let Some(tr) = tracks {
-        if let Some(a) = tr.alpha.as_ref().and_then(|t| t.sample(ctx.phase_ms)) {
+        let sf = |t: &Option<super::Track<f32>>| t.as_ref().and_then(|t| t.sample(ctx.phase_ms));
+        let sd = |t: &Option<super::Track<Dim>>| {
+            t.as_ref()
+                .and_then(|t| t.sample(ctx.phase_ms, ctx.vw, ctx.vh, ctx.unit, ctx.lh))
+        };
+        if let Some(a) = sf(&tr.alpha) {
             local_alpha *= a;
         }
-        if let Some(d) = tr
-            .dx
-            .as_ref()
-            .and_then(|t| t.sample(ctx.phase_ms, ctx.vw, ctx.vh, ctx.unit, ctx.lh))
-        {
-            local_dx = d;
-        }
-        if let Some(d) = tr
-            .dy
-            .as_ref()
-            .and_then(|t| t.sample(ctx.phase_ms, ctx.vw, ctx.vh, ctx.unit, ctx.lh))
-        {
-            local_dy = d;
-        }
-        if let Some(s) = tr.scale_x.as_ref().and_then(|t| t.sample(ctx.phase_ms)) {
-            scale_x = s;
-        }
-        if let Some(s) = tr.scale_y.as_ref().and_then(|t| t.sample(ctx.phase_ms)) {
-            scale_y = s;
-        }
-        if let Some(z) = tr
+        local_dx = sd(&tr.dx).unwrap_or(0.0);
+        local_dy = sd(&tr.dy).unwrap_or(0.0);
+        scale_x = sf(&tr.scale_x).unwrap_or(1.0);
+        scale_y = sf(&tr.scale_y).unwrap_or(1.0);
+        local_zoom = tr
             .zoom
             .as_ref()
             .and_then(|z| z.track.sample(ctx.phase_ms, ctx.z_clear, z.curve))
-        {
-            local_zoom = z;
-        }
+            .unwrap_or(1.0);
     }
     if layer.bind.alpha {
         local_alpha *= ctx.progress;
@@ -423,20 +406,10 @@ fn draw_layer(
 }
 
 fn lookup_sprite(atlas: &HudAtlas, key: &SpriteKey) -> Option<Rect> {
-    if let Some(r) = atlas.sprites.get(&key.primary) {
-        return Some(*r);
-    }
-    if let Some(alt) = &key.alt
-        && let Some(r) = atlas.sprites.get(alt)
-    {
-        return Some(*r);
-    }
-    if let Some(fb) = &key.fallback
-        && let Some(r) = atlas.sprites.get(fb)
-    {
-        return Some(*r);
-    }
-    None
+    let get = |k: &str| atlas.sprites.get(k).copied();
+    get(&key.primary)
+        .or_else(|| key.alt.as_deref().and_then(get))
+        .or_else(|| key.fallback.as_deref().and_then(get))
 }
 
 #[cfg(test)]
@@ -445,7 +418,8 @@ mod tests {
     use crate::level_loading::{OverlayPhase, ReloadOverlay};
     use crate::reload_transition::{
         Anchor, BorderSpec, CONTEXT_RELOAD, CONTEXT_SHADER, ColorSource, FlipbookFrames, Pivot,
-        PoolEntry, ProgressBind, SelectionMode, TransitionContext, TransitionPool, TransitionSpec,
+        PoolEntry, ProgressBind, SelectionMode, TransitionContext, TransitionPool, TransitionScene,
+        TransitionSpec,
     };
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -602,19 +576,8 @@ mod tests {
             scene,
         };
         let mut batch = HudBatch::scratch(size);
-        draw_scene(
-            &spec.scene,
-            spec.timing,
-            OverlayPhase::Hold,
-            0.0,
-            0.5,
-            None,
-            &mut batch,
-            &atlas,
-            &style,
-            &[],
-            "",
-        );
+        let frame = ReloadFrame::for_scene(spec.clone(), OverlayPhase::Hold, 0.5, None);
+        draw_scene(&frame, &mut batch, &atlas, &style, &[], "");
         let quads = batch.vertices.as_chunks::<6>().0;
         // 4 border quads + 1 clipped fill quad (width 98.0).
         assert_eq!(quads.len(), 5);
@@ -691,19 +654,16 @@ mod tests {
         };
         let mut batch = HudBatch::scratch(size);
         // Progress 0.5 -> frame index 2 (v: 0.5..0.75) and horizontal clip u: 0.0..0.5, w: 50.0.
-        draw_scene(
-            &scene,
-            timing,
+        let frame = ReloadFrame::for_scene(
+            TransitionSpec {
+                timing,
+                scene: Arc::new(scene),
+            },
             OverlayPhase::Hold,
-            0.0,
             0.5,
             None,
-            &mut batch,
-            &atlas,
-            &style,
-            &[],
-            "",
         );
+        draw_scene(&frame, &mut batch, &atlas, &style, &[], "");
         let quads = batch.vertices.as_chunks::<6>().0;
         assert_eq!(quads.len(), 1);
         let q = &quads[0];

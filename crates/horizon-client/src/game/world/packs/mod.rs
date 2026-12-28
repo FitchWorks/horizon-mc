@@ -187,12 +187,26 @@ pub(super) fn pack_reload_animations(
         .iter()
         .chain(additional.iter())
         .filter(|p| {
-            p.source
-                .open()
-                .is_ok_and(|src| src.contains("assets/horizon/transitions.json"))
+            p.source.open().is_ok_and(|src| {
+                src.contains("assets/horizon/transitions.json")
+                    || p.overlays.iter().any(|dir| {
+                        src.subdirectory(dir.trim_end_matches('/'))
+                            .is_ok_and(|sub| sub.contains("assets/horizon/transitions.json"))
+                    })
+            })
         })
         .map(|p| p.id.clone())
         .collect()
+}
+
+pub(super) fn sync_reload_animations(
+    ui: &mut horizon_client::options_ui::OptionsUi,
+    vanilla: &Path,
+    additional: &[Pack],
+    reload_animation: bool,
+) {
+    ui.pack_reload_animations = pack_reload_animations(vanilla, additional, reload_animation);
+    ui.pack_reload_animations_for = reload_animation;
 }
 
 /// The confirmation's callback, shared by the startup menu and in-game options.
@@ -209,7 +223,7 @@ pub(super) fn import_resource_packs(
     if outcome.copied {
         ui.update_pack_infos(pack_infos(vanilla, server, additional));
         ui.pack_configs = pack_configs(vanilla);
-        ui.pack_reload_animations = pack_reload_animations(vanilla, additional, reload_animation);
+        sync_reload_animations(ui, vanilla, additional, reload_animation);
     }
     ui.show_drop_outcome(&outcome);
 }
@@ -264,20 +278,17 @@ impl Game<'_> {
     /// The packs the pack screen offers and the current selection
     /// (`PackSelectionScreen` makes its `PackSelectionModel` from them).
     pub(super) fn refresh_pack_lists(&mut self) {
+        let root = self.vanilla_root();
         let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
-        let infos = pack_infos(&self.vanilla_root(), &self.server_packs.active, &additional);
-        let configs = pack_configs(&self.vanilla_root());
-        let reload_animations = pack_reload_animations(
-            &self.vanilla_root(),
-            &additional,
-            self.settings.extras.reload_animation,
-        );
+        let infos = pack_infos(&root, &self.server_packs.active, &additional);
+        let configs = pack_configs(&root);
         let browsing = self.settings.extras.pack_browser;
+        let reload_anim = self.settings.extras.reload_animation;
         let o = &mut self.ui.options;
         o.pack_browser = browsing;
         o.pack_infos = infos;
         o.pack_configs = configs;
-        o.pack_reload_animations = reload_animations;
+        sync_reload_animations(o, &root, &additional, reload_anim);
         o.pack_selection = self.settings.resource_packs.clone();
         o.pack_screen = None;
     }
@@ -318,13 +329,15 @@ impl Game<'_> {
             log::info!("Horizon: added the resource pack {name}");
             // Rebuilding the screen would shut the list; keep it and only
             // refresh what the lists read.
+            let root = self.vanilla_root();
             let selection = self.settings.resource_packs.clone();
             let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
-            let infos = pack_infos(&self.vanilla_root(), &self.server_packs.active, &additional);
+            let infos = pack_infos(&root, &self.server_packs.active, &additional);
             self.ui.options.pack_infos = infos;
-            self.ui.options.pack_configs = pack_configs(&self.vanilla_root());
-            self.ui.options.pack_reload_animations = pack_reload_animations(
-                &self.vanilla_root(),
+            self.ui.options.pack_configs = pack_configs(&root);
+            sync_reload_animations(
+                &mut self.ui.options,
+                &root,
                 &additional,
                 self.settings.extras.reload_animation,
             );
@@ -484,15 +497,20 @@ impl Game<'_> {
     /// Whether the resource reload overlay (`LoadingOverlay`) is currently showing:
     /// a reload is in flight and no mod hid it in `reload_overlay`.
     pub(in crate::game) fn reload_overlay_visible(&self) -> bool {
-        self.reload_overlay_shown()
+        self.pack_reload.is_some() && !self.reload_overlay_hidden
     }
-    /// Whether the overlay covers the frame and takes input: a reload is in
-    /// flight, its transition blocks input, and `reload_overlay` was not cancelled.
+    /// Whether an active overlay blocks input: a reload overlay with `block_input`
+    /// not hidden by a mod, or a startup catch-up overlay with `block_input`.
     pub(in crate::game) fn reload_overlay_shown(&self) -> bool {
-        self.pack_reload
+        (self
+            .pack_reload
             .as_ref()
             .is_some_and(|r| r.overlay.blocks_input())
-            && !self.reload_overlay_hidden
+            && !self.reload_overlay_hidden)
+            || self
+                .startup_reload_overlay
+                .as_ref()
+                .is_some_and(|(o, _)| o.blocks_input())
     }
     /// The active [`TransitionSpec`] configured by the player and loaded resource packs
     /// (always static vanilla when `horizon-extras` is disabled or `reloadAnimation` is off).

@@ -344,16 +344,14 @@ impl Game<'_> {
             .is_some_and(|(_, seen)| *seen != signature);
         self.pack_folder = Some((now, signature));
         if changed {
+            let root = self.vanilla_root();
             let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
-            let infos = super::packs::pack_infos(
-                &self.vanilla_root(),
-                &self.server_packs.active,
-                &additional,
-            );
+            let infos = super::packs::pack_infos(&root, &self.server_packs.active, &additional);
             self.ui.options.update_pack_infos(infos);
-            self.ui.options.pack_configs = super::packs::pack_configs(&self.vanilla_root());
-            self.ui.options.pack_reload_animations = super::packs::pack_reload_animations(
-                &self.vanilla_root(),
+            self.ui.options.pack_configs = super::packs::pack_configs(&root);
+            super::packs::sync_reload_animations(
+                &mut self.ui.options,
+                &root,
                 &additional,
                 self.settings.extras.reload_animation,
             );
@@ -603,6 +601,19 @@ impl Game<'_> {
                     self.settings.save(&Self::options_path());
                     self.settings.keys.sync_action_bindings();
                     self.apply_settings();
+                    if self.ui.options.pack_reload_animations_for
+                        != self.settings.extras.reload_animation
+                    {
+                        let root = self.vanilla_root();
+                        let additional =
+                            self.discover_mod_packs(mod_api::PackType::ClientResources);
+                        super::packs::sync_reload_animations(
+                            &mut self.ui.options,
+                            &root,
+                            &additional,
+                            self.settings.extras.reload_animation,
+                        );
+                    }
                     self.switch_mods();
                     self.sync_native_switches();
                     self.sync_pregen_option();

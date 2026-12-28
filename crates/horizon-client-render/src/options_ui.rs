@@ -1972,6 +1972,8 @@ pub struct OptionsUi {
     pub pack_configs: std::collections::BTreeMap<String, horizon_polytone::pack::Configs>,
     /// Folder packs that include `assets/horizon/transitions.json`.
     pub pack_reload_animations: std::collections::BTreeSet<String>,
+    /// The `reload_animation` value `pack_reload_animations` was computed for.
+    pub pack_reload_animations_for: bool,
     pub split_profiles: crate::split_profiles::SplitProfiles,
     /// HDR calibration while its page is open.
     pub calibration: Option<crate::hdr_calibration::Calibration>,
@@ -2083,6 +2085,7 @@ impl Default for OptionsUi {
             pack_options: Default::default(),
             pack_configs: Default::default(),
             pack_reload_animations: Default::default(),
+            pack_reload_animations_for: false,
             split_profiles: Default::default(),
             calibration: None,
             calibration_window: None,
@@ -3752,6 +3755,7 @@ impl OptionsUi {
                 crate::pack_screen::Action::EnableReloadAnimation => {
                     s.extras.reload_animation = true;
                     self.pack_reload_animations.clear();
+                    self.pack_reload_animations_for = true;
                     events.push(Event::Changed);
                 }
                 crate::pack_screen::Action::None => {}

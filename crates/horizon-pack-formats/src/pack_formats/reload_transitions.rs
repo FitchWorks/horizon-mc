@@ -41,6 +41,18 @@ pub(super) fn load(root: &ResourceSource) -> Option<Arc<TransitionPool>> {
             log::warn!("horizon: ignoring non-object {POOL_PATH}");
             continue;
         };
+        if let Some(v) = obj.get("replace")
+            && !v.is_boolean()
+        {
+            log::warn!("horizon: ignoring {POOL_PATH} with non-boolean 'replace'");
+            continue;
+        }
+        if let Some(v) = obj.get("entries")
+            && !v.is_array()
+        {
+            log::warn!("horizon: ignoring {POOL_PATH} with non-array 'entries'");
+            continue;
+        }
         if obj.get("replace").and_then(Value::as_bool).unwrap_or(false) {
             raw_entries.clear();
         }
@@ -242,27 +254,30 @@ fn parse_timing(value: Option<&Value>) -> TimingSpec {
     let Some(obj) = value.and_then(Value::as_object) else {
         return t;
     };
-    if let Some(v) = obj.get("enter_ms").and_then(Value::as_u64) {
-        t.enter_ms = v.min(u64::from(u32::MAX)) as u32;
+    let u32_field = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_u64)
+            .map(|v| v.min(u64::from(u32::MAX)) as u32)
+    };
+    if let Some(v) = u32_field("enter_ms") {
+        t.enter_ms = v;
     }
-    if let Some(v) = obj.get("min_total_ms").and_then(Value::as_u64) {
-        t.min_total_ms = v.min(u64::from(u32::MAX)) as u32;
-    } else if let Some(dwell) = obj.get("min_dwell_ms").and_then(Value::as_u64) {
-        t.min_total_ms = t
-            .enter_ms
-            .saturating_add(dwell.min(u64::from(u32::MAX)) as u32);
+    if let Some(v) = u32_field("min_total_ms") {
+        t.min_total_ms = v;
+    } else if let Some(dwell) = u32_field("min_dwell_ms") {
+        t.min_total_ms = t.enter_ms.saturating_add(dwell);
     }
     if let Some(v) = obj.get("wait_for_full_bar").and_then(Value::as_bool) {
         t.wait_for_full_bar = v;
     }
-    if let Some(v) = obj.get("full_hold_ms").and_then(Value::as_u64) {
-        t.full_hold_ms = v.min(u64::from(u32::MAX)) as u32;
+    if let Some(v) = u32_field("full_hold_ms") {
+        t.full_hold_ms = v;
     }
-    if let Some(v) = obj.get("bar_clear_ms").and_then(Value::as_u64) {
-        t.bar_clear_ms = v.min(u64::from(u32::MAX)) as u32;
+    if let Some(v) = u32_field("bar_clear_ms") {
+        t.bar_clear_ms = v;
     }
-    if let Some(v) = obj.get("exit_ms").and_then(Value::as_u64) {
-        t.exit_ms = v.min(u64::from(u32::MAX)) as u32;
+    if let Some(v) = u32_field("exit_ms") {
+        t.exit_ms = v;
     }
     t
 }
@@ -403,26 +418,16 @@ fn parse_layer(
         Some(s) => parse_pivot(s)?,
         None => Pivot::Center,
     };
-    let x = obj
-        .get("x")
-        .map(parse_dim)
-        .transpose()?
-        .unwrap_or(Dim::ZERO);
-    let y = obj
-        .get("y")
-        .map(parse_dim)
-        .transpose()?
-        .unwrap_or(Dim::ZERO);
-    let w = obj
-        .get("w")
-        .map(parse_dim)
-        .transpose()?
-        .unwrap_or(Dim::ZERO);
-    let h = obj
-        .get("h")
-        .map(parse_dim)
-        .transpose()?
-        .unwrap_or(Dim::ZERO);
+    let dim = |k: &str| {
+        obj.get(k)
+            .map(parse_dim)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    let x = dim("x")?;
+    let y = dim("y")?;
+    let w = dim("w")?;
+    let h = dim("h")?;
     let alpha = obj
         .get("alpha")
         .and_then(as_f32)
@@ -431,22 +436,15 @@ fn parse_layer(
     let phases = parse_phase_mask(obj.get("phases"))?;
     let bind = parse_progress_bind(obj.get("bind"))?;
 
-    let enter = obj
-        .get("enter")
-        .map(|v| parse_phase_tracks(v, Some(clips)))
-        .transpose()?;
-    let hold = obj
-        .get("hold")
-        .map(|v| parse_phase_tracks(v, Some(clips)))
-        .transpose()?;
-    let bar_clear = obj
-        .get("bar_clear")
-        .map(|v| parse_phase_tracks(v, Some(clips)))
-        .transpose()?;
-    let exit = obj
-        .get("exit")
-        .map(|v| parse_phase_tracks(v, Some(clips)))
-        .transpose()?;
+    let phase = |k: &str| {
+        obj.get(k)
+            .map(|v| parse_phase_tracks(v, Some(clips)))
+            .transpose()
+    };
+    let enter = phase("enter")?;
+    let hold = phase("hold")?;
+    let bar_clear = phase("bar_clear")?;
+    let exit = phase("exit")?;
 
     Ok(Layer {
         kind,
@@ -527,6 +525,14 @@ fn parse_progress_bind(value: Option<&Value>) -> Result<ProgressBind, String> {
     })
 }
 
+fn opt_track<T: Copy>(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    parse_val: impl Fn(&Value) -> Result<T, String>,
+) -> Result<Option<Track<T>>, String> {
+    obj.get(key).map(|v| parse_track(v, parse_val)).transpose()
+}
+
 fn parse_phase_tracks(
     value: &Value,
     clips: Option<&BTreeMap<String, PhaseTracks>>,
@@ -534,14 +540,15 @@ fn parse_phase_tracks(
     let obj = value
         .as_object()
         .ok_or_else(|| "phase track block must be an object".to_owned())?;
+    let f32_val = |v: &Value| as_f32(v).ok_or_else(|| format!("expected number, got {v}"));
     let overlay = PhaseTracks {
-        alpha: obj.get("alpha").map(parse_f32_track).transpose()?,
-        dx: obj.get("dx").map(parse_dim_track).transpose()?,
-        dy: obj.get("dy").map(parse_dim_track).transpose()?,
-        scale_x: obj.get("scale_x").map(parse_f32_track).transpose()?,
-        scale_y: obj.get("scale_y").map(parse_f32_track).transpose()?,
+        alpha: opt_track(obj, "alpha", f32_val)?,
+        dx: opt_track(obj, "dx", parse_dim)?,
+        dy: opt_track(obj, "dy", parse_dim)?,
+        scale_x: opt_track(obj, "scale_x", f32_val)?,
+        scale_y: opt_track(obj, "scale_y", f32_val)?,
         zoom: obj.get("zoom").map(parse_zoom_track).transpose()?,
-        color: obj.get("color").map(parse_color_track).transpose()?,
+        color: opt_track(obj, "color", parse_color)?,
     };
     if let Some(clip_name) = obj.get("clip").and_then(Value::as_str) {
         let map = clips.ok_or_else(|| "nested 'clip' inside clip definition".to_owned())?;
@@ -554,20 +561,6 @@ fn parse_phase_tracks(
     Ok(overlay)
 }
 
-fn parse_f32_track(value: &Value) -> Result<Track<f32>, String> {
-    parse_track(value, |v| {
-        as_f32(v).ok_or_else(|| format!("expected number, got {v}"))
-    })
-}
-
-fn parse_dim_track(value: &Value) -> Result<Track<Dim>, String> {
-    parse_track(value, parse_dim)
-}
-
-fn parse_color_track(value: &Value) -> Result<Track<ColorSource>, String> {
-    parse_track(value, parse_color)
-}
-
 fn parse_zoom_track(value: &Value) -> Result<ZoomTrack, String> {
     let curve = match value.get("curve").and_then(Value::as_str) {
         Some("exp") => ZoomCurve::Exp,
@@ -578,10 +571,26 @@ fn parse_zoom_track(value: &Value) -> Result<ZoomTrack, String> {
     Ok(ZoomTrack { track, curve })
 }
 
+fn opt_ease(v: Option<&Value>) -> Result<Easing, String> {
+    v.and_then(Value::as_str)
+        .map_or(Ok(Easing::Linear), parse_easing)
+}
+
 fn parse_track<T: Copy>(
     value: &Value,
     parse_val: impl Fn(&Value) -> Result<T, String>,
 ) -> Result<Track<T>, String> {
+    let two = |from: &Value, to: &Value, start: &Value, end: &Value, ease: Option<&Value>| {
+        let start_ms = as_f32(start).ok_or_else(|| "invalid track start_ms".to_owned())?;
+        let end_ms = as_f32(end).ok_or_else(|| "invalid track end_ms".to_owned())?;
+        Ok(Track::two(
+            parse_val(from)?,
+            parse_val(to)?,
+            start_ms,
+            end_ms,
+            opt_ease(ease)?,
+        ))
+    };
     if let Some(obj) = value.as_object() {
         let from = obj
             .get("from")
@@ -594,19 +603,7 @@ fn parse_track<T: Copy>(
             .and_then(Value::as_array)
             .filter(|a| a.len() == 2)
             .ok_or_else(|| "track object 'at' must be [start_ms, end_ms]".to_owned())?;
-        let start_ms = as_f32(&at[0]).ok_or_else(|| "invalid track start_ms".to_owned())?;
-        let end_ms = as_f32(&at[1]).ok_or_else(|| "invalid track end_ms".to_owned())?;
-        let ease = match obj.get("ease").and_then(Value::as_str) {
-            Some(s) => parse_easing(s)?,
-            None => Easing::Linear,
-        };
-        return Ok(Track::two(
-            parse_val(from)?,
-            parse_val(to)?,
-            start_ms,
-            end_ms,
-            ease,
-        ));
+        return two(from, to, &at[0], &at[1], obj.get("ease"));
     }
     let arr = value
         .as_array()
@@ -616,22 +613,10 @@ fn parse_track<T: Copy>(
     }
     // 5-tuple shorthand: [from, to, start_ms, end_ms, ease]
     if !arr[0].is_object() {
-        if arr.len() < 4 || arr.len() > 5 {
+        if !(4..=5).contains(&arr.len()) {
             return Err("shorthand track must be [from, to, start_ms, end_ms, ease?]".to_owned());
         }
-        let start_ms = as_f32(&arr[2]).ok_or_else(|| "invalid track start_ms".to_owned())?;
-        let end_ms = as_f32(&arr[3]).ok_or_else(|| "invalid track end_ms".to_owned())?;
-        let ease = match arr.get(4).and_then(Value::as_str) {
-            Some(s) => parse_easing(s)?,
-            None => Easing::Linear,
-        };
-        return Ok(Track::two(
-            parse_val(&arr[0])?,
-            parse_val(&arr[1])?,
-            start_ms,
-            end_ms,
-            ease,
-        ));
+        return two(&arr[0], &arr[1], &arr[2], &arr[3], arr.get(4));
     }
     if arr.len() > MAX_KEYFRAMES {
         return Err(format!("track exceeds max {MAX_KEYFRAMES} keyframes"));
@@ -648,15 +633,11 @@ fn parse_track<T: Copy>(
         let v = kobj
             .get("v")
             .ok_or_else(|| "keyframe missing 'v'".to_owned())?;
-        let ease = match kobj.get("ease").and_then(Value::as_str) {
-            Some(s) => parse_easing(s)?,
-            None => Easing::Linear,
-        };
-        kfs.push(Keyframe {
+        kfs.push(Keyframe::new(
             ms,
-            value: parse_val(v)?,
-            ease,
-        });
+            parse_val(v)?,
+            opt_ease(kobj.get("ease"))?,
+        ));
     }
     kfs.sort_by(|a, b| a.ms.total_cmp(&b.ms));
     Ok(Track(kfs))
@@ -696,15 +677,13 @@ fn parse_color(value: &Value) -> Result<ColorSource, String> {
         "$bar_border" => Ok(ColorSource::BarBorder),
         hex if hex.starts_with('#') => {
             let digits = &hex[1..];
-            match digits.len() {
-                6 => u32::from_str_radix(digits, 16)
-                    .map(|rgb| ColorSource::Literal(0xFF00_0000 | rgb))
-                    .map_err(|_| format!("invalid hex color {s:?}")),
-                8 => u32::from_str_radix(digits, 16)
-                    .map(ColorSource::Literal)
-                    .map_err(|_| format!("invalid hex color {s:?}")),
-                _ => Err(format!("invalid hex color {s:?}")),
+            if !matches!(digits.len(), 6 | 8) {
+                return Err(format!("invalid hex color {s:?}"));
             }
+            let prefix = if digits.len() == 6 { 0xFF00_0000 } else { 0 };
+            u32::from_str_radix(digits, 16)
+                .map(|v| ColorSource::Literal(prefix | v))
+                .map_err(|_| format!("invalid hex color {s:?}"))
         }
         other => Err(format!("unknown color token {other:?}")),
     }
@@ -756,7 +735,7 @@ fn parse_easing(s: &str) -> Result<Easing, String> {
 }
 
 fn as_f32(v: &Value) -> Option<f32> {
-    v.as_f64().filter(|n| n.is_finite()).map(|n| n as f32)
+    v.as_f64().map(|n| n as f32).filter(|n| n.is_finite())
 }
 
 #[cfg(test)]
@@ -834,6 +813,42 @@ mod tests {
         assert_eq!(pool.selection, SelectionMode::First);
         assert_eq!(pool.entries.len(), 1);
         assert_eq!(pool.entries[0].id, "horizon:b");
+
+        let bad_replace = r#"{"replace":true,"entries":"oops"}"#;
+        let preserved = ResourceSource::layered_stack(
+            BTreeMap::from([
+                (
+                    POOL_PATH.to_owned(),
+                    Resource::bytes(bad_replace.as_bytes().to_vec()),
+                ),
+                (
+                    "assets/horizon/transitions/a.json".to_owned(),
+                    Resource::bytes(tr_json.as_bytes().to_vec()),
+                ),
+            ]),
+            BTreeMap::from([(
+                POOL_PATH.to_owned(),
+                vec![Resource::bytes(base_pool.as_bytes().to_vec())],
+            )]),
+            ResourceSource::default(),
+        );
+        let pool = load(&preserved).expect("malformed replace keeps lower pool");
+        assert_eq!(pool.entries.len(), 1);
+        assert_eq!(pool.entries[0].id, "horizon:a");
+
+        let empty_replace = r#"{"replace":true,"entries":[]}"#;
+        let cleared = ResourceSource::layered_stack(
+            BTreeMap::from([(
+                POOL_PATH.to_owned(),
+                Resource::bytes(empty_replace.as_bytes().to_vec()),
+            )]),
+            BTreeMap::from([(
+                POOL_PATH.to_owned(),
+                vec![Resource::bytes(base_pool.as_bytes().to_vec())],
+            )]),
+            ResourceSource::default(),
+        );
+        assert!(load(&cleared).is_none());
     }
 
     #[test]
@@ -899,6 +914,11 @@ mod tests {
             "layers": [{"type": "sprite", "sprite": "test:gui/bar", "frames": {"count": 0}}]
         });
         assert!(parse_transition_value(&bad_flipbook).is_err());
+
+        let overflow_dim = serde_json::json!({
+            "layers": [{"type": "rect", "w": 1e100, "h": "1u"}]
+        });
+        assert!(parse_transition_value(&overflow_dim).is_err());
 
         // Pool skips bad, zero-weight, and invalid-weight entries; clamps huge u64 weight to MAX_WEIGHT.
         let src = ResourceSource::indexed(BTreeMap::from([
