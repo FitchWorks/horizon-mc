@@ -564,14 +564,15 @@ The event carries `event.state` (`cause`, `stage`, raw `progress`,
 `LoadingOverlayStyle`), the stock status `line`, and `event.draw` in GUI pixels.
 
 Return `Some(ReloadOverlayReplacement)` to claim the frame (the first
-replacement wins, running before `reload_overlay` v1). Return `None` without
-drawing to fall through to `reload_overlay` v1 and Horizon's stock painter.
-`opaque` controls whether world rendering is skipped underneath and satisfies
-deferred shader-swap gating; `block_input` gates input independently; and
-`keep_alive` keeps calling the hook after `finishing_ms` becomes `Some` so a
-custom exit animation can finish, capped at
-`MAX_RELOAD_OVERLAY_KEEP_ALIVE_MS`. Existing `reload_overlay` v1 listeners
-continue to work unchanged when no v2 listener claims the frame.
+replacement wins, running before `reload_overlay` v1 on resource reloads). Return
+`None` without drawing to fall through to `reload_overlay` v1 for
+`ResourceReload`, or directly to Horizon's stock painter for `ShaderCompile` and
+`Preview`. `opaque` controls whether world rendering is skipped underneath and
+satisfies deferred shader-swap gating; `block_input` gates input independently;
+and `keep_alive` keeps calling the hook after `finishing_ms` becomes `Some` so a
+custom exit animation can finish, capped at `MAX_RELOAD_OVERLAY_KEEP_ALIVE_MS`.
+Existing `reload_overlay` v1 listeners continue to work unchanged on resource
+reloads when no v2 listener claims the frame.
 
 ## Taking a screenshot
 

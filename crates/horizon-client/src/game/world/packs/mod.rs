@@ -978,6 +978,16 @@ pub(in crate::game) fn v2_overlay_complete(
                 >= mod_api::MAX_RELOAD_OVERLAY_KEEP_ALIVE_MS as f32)
 }
 
+/// Whether a deferred shader swap may proceed while `reload_overlay_v2` claims the frame.
+/// Opaque curtains satisfy the gate immediately; non-opaque replacements fall through after
+/// a bounded 350 ms enter window so they never stall shader swaps indefinitely.
+pub(in crate::game) fn shader_toggle_v2_ready(
+    rep: mod_api::ReloadOverlayReplacement,
+    elapsed_ms: f32,
+) -> bool {
+    rep.opaque || elapsed_ms >= 350.0
+}
+
 /// The `reload_overlay` stage for a staging checkpoint index: the worker's
 /// `progress.set` calls walk `RELOAD_LINES` in this order.
 fn reload_overlay_stage(index: u32) -> mod_api::ReloadOverlayStage {
@@ -1546,6 +1556,10 @@ mod tests {
             finished_at + Duration::from_millis(u64::from(MAX_RELOAD_OVERLAY_KEEP_ALIVE_MS)),
             held,
         ));
+        assert!(shader_toggle_v2_ready(curtain, 0.0));
+        assert!(!shader_toggle_v2_ready(held, 0.0));
+        assert!(!shader_toggle_v2_ready(held, 349.0));
+        assert!(shader_toggle_v2_ready(held, 350.0));
     }
 
     #[test]

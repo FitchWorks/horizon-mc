@@ -1245,6 +1245,7 @@ struct Game<'a> {
     reload_overlay_draw: Option<HudBatch>,
     loading_overlay_preview: Cell<Option<LoadingOverlayPreview>>,
     loading_overlay_preview_finished: Cell<Option<Instant>>,
+    loading_overlay_preview_policy: Cell<Option<mod_api::ReloadOverlayReplacement>>,
     loading_overlay_preview_input: LoadingOverlayPreviewInput,
     /// A server's resource packs (game/world/server_packs.rs).
     server_packs: server_packs::ServerPackState,
@@ -8950,6 +8951,7 @@ impl Game<'_> {
         }
         // Client setup can request this before any frame. Start the clock when it is drawn.
         self.loading_overlay_preview_finished.set(None);
+        self.loading_overlay_preview_policy.set(None);
         self.loading_overlay_preview
             .set(Some(LoadingOverlayPreview::Queued(Duration::from_millis(
                 u64::from(desired_ms),
@@ -8977,9 +8979,23 @@ impl Game<'_> {
         if self.loading_overlay_preview_interrupted() {
             self.loading_overlay_preview.set(None);
             self.loading_overlay_preview_finished.set(None);
+            self.loading_overlay_preview_policy.set(None);
             return false;
         }
         true
+    }
+
+    fn loading_overlay_preview_blocks_input(&self) -> bool {
+        self.loading_overlay_preview_active()
+            && self
+                .loading_overlay_preview_policy
+                .get()
+                .is_none_or(|rep| rep.block_input)
+    }
+
+    fn finish_opaque_overlay_batch(&mut self, hud: &mut HudBatch) {
+        hud.dynamic_commands = self.dynamic_textures.take_commands();
+        hud.dynamic_store = Some(self.dynamic_textures.gpu_store());
     }
 
     fn prepare_loading_overlay_preview_input(&mut self) {
@@ -9006,6 +9022,7 @@ impl Game<'_> {
     fn dismiss_loading_overlay_preview(&self) {
         // Do not let the dismissal or a second input reach the screen before it is shown again.
         self.loading_overlay_preview_finished.set(None);
+        self.loading_overlay_preview_policy.set(None);
         self.loading_overlay_preview
             .set(Some(LoadingOverlayPreview::Closing));
     }
@@ -9149,7 +9166,7 @@ impl Game<'_> {
         // `Gui.setScreen` clears the focus of the screen it leaves: a menu
         // that comes back starts with no widget highlighted.
         self.drop_left_screen_focus();
-        if self.loading_overlay_preview_active() {
+        if self.loading_overlay_preview_blocks_input() {
             self.prepare_loading_overlay_preview_input();
         }
         // Minecraft.doWorldLoad: the LevelLoadingScreen while single player's
@@ -9311,6 +9328,7 @@ impl Game<'_> {
                 }
                 None
             } else {
+                let was_blocked = self.reload_overlay_shown();
                 self.reload_overlay_v2_policy = None;
                 let mut canceled = false;
                 let mut draw = None;
@@ -9319,12 +9337,11 @@ impl Game<'_> {
                     self.native_reload_overlay(progress, stage, line, &mut batch, &mut canceled);
                     draw = canceled.then_some(batch);
                 }
-                let was_hidden = self.reload_overlay_hidden;
                 self.reload_overlay_hidden = canceled;
                 self.reload_overlay_draw = draw;
-                if was_hidden && !canceled {
-                    // The stock overlay takes input again: let go of what was pressed
-                    // while it was hidden (`KeyMapping.releaseAll`).
+                if !was_blocked && !canceled {
+                    // Input blocking resumed (from v1 cancel or a non-blocking v2 replacement):
+                    // let go of what was pressed while it was live (`KeyMapping.releaseAll`).
                     self.clear_held_inputs_for_overlay();
                 }
                 (!canceled).then_some((frame, style, logo))
@@ -9423,23 +9440,29 @@ impl Game<'_> {
             }
         };
         if self.shader_toggle_pending
-            && (self.reload_overlay_v2_policy.is_some()
-                || matches!(
-                    &reload_frame,
-                    Some((frame, style, _))
-                        if frame.is_opaque(style)
-                            || !matches!(
-                                frame.phase,
-                                horizon_client::level_loading::OverlayPhase::Enter { .. }
-                            )
-                ))
+            && (self.reload_overlay_v2_policy.is_some_and(|rep| {
+                let elapsed = self
+                    .shader_reload_overlay
+                    .as_ref()
+                    .map_or(350.0, |o| o.elapsed_ms(Instant::now()));
+                packs::shader_toggle_v2_ready(rep, elapsed)
+            }) || matches!(
+                &reload_frame,
+                Some((frame, style, _))
+                    if frame.is_opaque(style)
+                        || !matches!(
+                            frame.phase,
+                            horizon_client::level_loading::OverlayPhase::Enter { .. }
+                        )
+            ))
         {
             self.shader_toggle_pending = false;
             if self.title.is_none() && self.player.is_some() {
                 self.tick_shader_pack_loading();
             }
         }
-        if let Some(hud) = v2_opaque {
+        if let Some(mut hud) = v2_opaque {
+            self.finish_opaque_overlay_batch(&mut hud);
             pr.lap("pr_loading");
             drop(prepare);
             let result = consume(self.renderer.as_mut().unwrap(), &loading_frame(&hud));
@@ -9491,33 +9514,44 @@ impl Game<'_> {
                 style,
             )
             .with_timing(progress, elapsed_ms, self.frame_ticks * 50.0, finishing_ms);
-            if let Some((hud, rep)) = self.try_reload_overlay_v2(size, v2_state, "") {
+            if let Some((mut hud, rep)) = self.try_reload_overlay_v2(size, v2_state, "") {
+                let was_blocked = self.loading_overlay_preview_blocks_input();
+                self.loading_overlay_preview_policy.set(Some(rep));
+                if !was_blocked && rep.block_input {
+                    self.clear_held_inputs_for_overlay();
+                }
                 let keep_alive = finishing_ms.is_some_and(|ms| {
                     rep.keep_alive && ms < mod_api::MAX_RELOAD_OVERLAY_KEEP_ALIVE_MS as f32
                 });
+                let clear_finished = !keep_alive && finishing;
                 let advance = if keep_alive {
                     self.loading_overlay_preview.get()
                 } else {
-                    if finishing {
-                        self.loading_overlay_preview_finished.set(None);
-                    }
                     Some(next)
                 };
                 if rep.opaque {
+                    self.finish_opaque_overlay_batch(&mut hud);
                     pr.lap("pr_loading");
                     drop(prepare);
                     let result = consume(self.renderer.as_mut().unwrap(), &loading_frame(&hud));
                     self.frame_drawn = matches!(result, Ok(true));
                     self.hud_throttle.frame_ended(self.frame_drawn);
                     if self.frame_drawn {
+                        if clear_finished {
+                            self.loading_overlay_preview_finished.set(None);
+                        }
                         self.loading_overlay_preview.set(advance);
                     }
                     return result;
+                }
+                if clear_finished {
+                    self.loading_overlay_preview_finished.set(None);
                 }
                 self.reload_overlay_draw = Some(hud);
                 self.loading_overlay_preview.set(advance);
             } else {
                 self.loading_overlay_preview_finished.set(None);
+                self.loading_overlay_preview_policy.set(None);
                 let mut hud = HudBatch::new(size, self.settings.gui_scale_inputs());
                 Self::draw_native_loading_overlay(
                     &mut hud,
@@ -10133,9 +10167,14 @@ impl Game<'_> {
             )
             .with_timing(frame.progress, 0.0, self.frame_ticks * 50.0, None);
             self.shader_reload_overlay = Some(overlay);
-            if let Some((batch, rep)) = self.try_reload_overlay_v2(size, v2_state, "") {
+            if let Some((mut batch, rep)) = self.try_reload_overlay_v2(size, v2_state, "") {
+                let was_blocked = self.reload_overlay_shown();
                 self.reload_overlay_v2_policy = Some(rep);
+                if !was_blocked && rep.block_input {
+                    self.clear_held_inputs_for_overlay();
+                }
                 if rep.opaque {
+                    self.finish_opaque_overlay_batch(&mut batch);
                     pr.lap("pr_loading");
                     drop(prepare);
                     return self
@@ -10144,7 +10183,7 @@ impl Game<'_> {
                         .unwrap()
                         .render(&loading_frame(&batch));
                 }
-                self.reload_overlay_draw = Some(batch);
+                hud.append(&mut batch);
             } else {
                 self.reload_overlay_v2_policy = None;
                 Self::draw_native_loading_overlay(
@@ -10545,6 +10584,7 @@ impl Game<'_> {
             )
         {
             self.loading_overlay_preview.set(None);
+            self.loading_overlay_preview_policy.set(None);
         }
         // Restore storage even when rendering fails (for example, a lost surface).
         self.hud_batch = hud;
@@ -12698,6 +12738,7 @@ impl<'a> Game<'a> {
             reload_overlay_draw: None,
             loading_overlay_preview: Cell::new(None),
             loading_overlay_preview_finished: Cell::new(None),
+            loading_overlay_preview_policy: Cell::new(None),
             loading_overlay_preview_input: LoadingOverlayPreviewInput::default(),
             server_packs: Default::default(),
             insecure_chat: Default::default(),
